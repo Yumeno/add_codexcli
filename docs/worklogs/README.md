@@ -10,6 +10,7 @@ Issueに紐づかない作業は、`issue-NN`を作業内容を表す短い識�
 
 ## 記録一覧
 
+- [2026-12-06 Issue #49 codex-implement の helper 化](2026-12-06-issue-49-implement-helper.md)
 - [2026-12-06 Issue #47 `-Cd` でリポジトリを直接読ませるときの事前確認と前後比較](2026-12-06-issue-47-cd-read-guard.md)
 - [2026-09-19 Issue #44 画像生成ガイドの GPT Image 2.5 対応と E2E 実測](2026-09-19-issue-44-image-gen-2.5-e2e.md)
 - [2026-07-10 Codex CLI 画像生成・編集の応用テストと reference 文書整備](2026-07-10-image-gen-reference.md)

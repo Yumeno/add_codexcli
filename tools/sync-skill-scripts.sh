@@ -41,7 +41,8 @@ skill_helpers() {
             printf '%s\n' codex-wrapper.sh codex-wrapper.ps1
             ;;
         codex-implement)
-            printf '%s\n' codex-wrapper.sh codex-wrapper.ps1 codex-verify.sh codex-verify.ps1
+            printf '%s\n' codex-wrapper.sh codex-wrapper.ps1 codex-verify.sh codex-verify.ps1 \
+                codex-implement.sh codex-implement.ps1 codex-implement-safety.txt
             ;;
         list-codex-models)
             printf '%s\n' codex-wrapper.sh codex-wrapper.ps1 list-codex-models.sh list-codex-models.ps1
