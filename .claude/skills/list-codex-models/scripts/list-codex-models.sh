@@ -11,6 +11,9 @@
 # - No JSON parser dependency: name extraction is a best-effort grep/awk.
 #   If the JSON shape changes and extraction yields nothing, the raw JSON
 #   is printed as a fallback so the caller can still see the data.
+# - Known difference from list-codex-models.ps1: this regex extraction also
+#   picks names out of malformed JSON, whereas the ps1 version parses the JSON
+#   and prints the raw output if parsing fails. Kept as is to avoid dependencies.
 
 set -euo pipefail
 
@@ -85,12 +88,22 @@ if [[ -n "$JSON_OUT" ]]; then
     exit 0
 fi
 
-# Best-effort name extraction. Matches "id"/"name"/"slug" string fields,
-# which covers the common shapes used by openai/codex's model catalog.
-NAMES=$(printf '%s' "$RAW" \
-    | grep -oE '"(id|name|slug)"[[:space:]]*:[[:space:]]*"[^"]+"' \
-    | awk -F'"' '{print $4}' \
-    | sort -u)
+# Best-effort name extraction.
+# Each model entry carries its own "slug" (the name to pass to --model). Other
+# objects in the catalog (e.g. service tiers such as {"id":"priority",
+# "name":"Fast"}) also have "id"/"name" fields that are NOT model names, so
+# "slug" wins whenever any slug is present. Only when no slug exists at all do
+# we fall back to the older "id"/"name"/"slug" extraction (older catalog shapes).
+extract_names() {
+    printf '%s' "$RAW" \
+        | { grep -oE "\"($1)\"[[:space:]]*:[[:space:]]*\"[^\"]+\"" || true; } \
+        | awk -F'"' '{print $4}' \
+        | sort -u
+}
+NAMES=$(extract_names 'slug')
+if [[ -z "$NAMES" ]]; then
+    NAMES=$(extract_names 'id|name|slug')
+fi
 
 if [[ -n "$NAMES" ]]; then
     printf '%s\n' "$NAMES"

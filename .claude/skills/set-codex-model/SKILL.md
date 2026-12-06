@@ -46,7 +46,7 @@ powershell -ExecutionPolicy Bypass -NoProfile -File "<scripts-root>\codex-wrappe
 
 **モデル名を渡して保存:**
 ```bash
-powershell -ExecutionPolicy Bypass -NoProfile -File "<scripts-root>\codex-wrapper.ps1" -SetModel "gpt-5.5"
+powershell -ExecutionPolicy Bypass -NoProfile -File "<scripts-root>\codex-wrapper.ps1" -SetModel "gpt-6-sol"
 ```
 
 不正な文字を含むモデル名は wrapper 側で拒否される (`^[A-Za-z0-9._:/-]+$` のみ許可)。
@@ -55,7 +55,7 @@ powershell -ExecutionPolicy Bypass -NoProfile -File "<scripts-root>\codex-wrappe
 
 ```bash
 bash "<scripts-root>/codex-wrapper.sh" --show-model
-bash "<scripts-root>/codex-wrapper.sh" --set-model "gpt-5.5"
+bash "<scripts-root>/codex-wrapper.sh" --set-model "gpt-6-sol"
 ```
 
 ### 2. 失敗検知 (重要)
@@ -78,7 +78,7 @@ wrapper が失敗したとき (例: 不正な文字を含むモデル名)、**st
 ```
 ## codex-wrapper の現在のモデル設定
 
-(コマンドの出力をそのまま貼る。例: model=gpt-5.5 (source: config))
+(コマンドの出力をそのまま貼る。例: model=gpt-6-sol (source: config))
 
 ---
 *変更するには `/set-codex-model <モデル名>`*

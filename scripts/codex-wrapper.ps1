@@ -314,6 +314,16 @@ function Stage-Attachments {
     return $entries
 }
 
+# Replay codex's captured stdout on stderr (debug aid for failure paths only).
+# Prints nothing when stdout was empty.
+function Write-CodexStdout {
+    param([string]$Text)
+    if (-not [string]::IsNullOrWhiteSpace($Text)) {
+        [Console]::Error.WriteLine("Codex stdout:")
+        [Console]::Error.WriteLine($Text.TrimEnd())
+    }
+}
+
 function Cleanup {
     foreach ($f in @($script:outFile, $script:errFile)) {
         if (Test-Path $f) { Remove-Item $f -Force -ErrorAction SilentlyContinue }
@@ -391,6 +401,7 @@ function Convert-ArgumentToCommandLine {
 }
 
 $codexExit = 0
+$codexStdout = ""
 try {
     # --- Build codex arguments ---
     # Sandbox is always passed. Default read-only mirrors the bash wrapper
@@ -440,7 +451,26 @@ try {
     $pinfo.RedirectStandardOutput = $true
     $pinfo.RedirectStandardError = $true
 
-    $process = [System.Diagnostics.Process]::Start($pinfo)
+    # Process.StandardInput is created with an encoding derived from the console
+    # input code page. For UTF-8 (65001) that encoding emits a BOM into the child's
+    # stdin as soon as the process starts. Swap in a preamble-less UTF-8 encoding
+    # object (same code page) just for the Start call; restore it right after.
+    # Skipped for any other code page. Failure here is non-fatal.
+    $prevInputEncoding = $null
+    try {
+        if ([Console]::InputEncoding.CodePage -eq 65001) {
+            $prevInputEncoding = [Console]::InputEncoding
+            [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)
+        }
+    } catch { $prevInputEncoding = $null }
+    try {
+        $process = [System.Diagnostics.Process]::Start($pinfo)
+    } finally {
+        if ($null -ne $prevInputEncoding) {
+            try { [Console]::InputEncoding = $prevInputEncoding }
+            catch { [Console]::Error.WriteLine("Warning: failed to restore [Console]::InputEncoding: $($_.Exception.Message)") }
+        }
+    }
 
     # Stdin protocol:
     #   - With context: write context bytes (no trailing newline so the file
@@ -463,16 +493,31 @@ try {
     if (-not $exited) {
         try {
             & taskkill /PID $process.Id /T /F 2>$null | Out-Null
-            $process.WaitForExit()
+            # Bounded wait: do not hang if the kill did not take effect.
+            [void]$process.WaitForExit(5000)
         } catch {
             try { $process.Kill() } catch {}
         }
+        # Collect whatever codex wrote before it was killed, for debugging. The
+        # async reads may never finish if a surviving descendant still holds the
+        # pipes, so each wait is capped and we give up on the read after that.
+        $partialOut = ""
+        $partialErr = ""
+        try { if ($stdoutTask.Wait(3000)) { $partialOut = $stdoutTask.Result } } catch {}
+        try { if ($stderrTask.Wait(3000)) { $partialErr = $stderrTask.Result } } catch {}
+        if (-not [string]::IsNullOrWhiteSpace($partialErr)) {
+            [Console]::Error.WriteLine("Stderr:")
+            [Console]::Error.WriteLine($partialErr.TrimEnd())
+        }
+        Write-CodexStdout $partialOut
         Cleanup
         Fail 2 "Codex CLI timed out after ${Timeout}s"
     }
 
     $codexExit = $process.ExitCode
-    $null = $stdoutTask.Result  # Consume stdout (we read from -o file instead)
+    # codex also prints its final message on stdout; the answer is read from the
+    # -o file, so stdout is not forwarded. It is kept for replay on failure paths.
+    $codexStdout = $stdoutTask.Result
     $stderrContent = $stderrTask.Result
 
     # Write stderr to file for error reporting
@@ -496,6 +541,7 @@ try {
                 [Console]::Error.WriteLine("Stderr:")
                 [Console]::Error.WriteLine((Get-Content $errFile -Raw -Encoding UTF8))
             }
+            Write-CodexStdout $codexStdout
             Cleanup
             exit 1
         }
@@ -506,6 +552,7 @@ try {
             [Console]::Error.WriteLine("Stderr:")
             [Console]::Error.WriteLine((Get-Content $errFile -Raw -Encoding UTF8))
         }
+        Write-CodexStdout $codexStdout
         Cleanup
         exit 1
     }
@@ -527,6 +574,7 @@ Cleanup
 if ($codexExit -ne 0) {
     Write-Output ("{0} Codex CLI exited with non-zero status: {1}" -f $ErrorSentinel, $codexExit)
     [Console]::Error.WriteLine("Error: Codex CLI exited with non-zero status: $codexExit")
+    Write-CodexStdout $codexStdout
     exit $codexExit
 }
     exit 0

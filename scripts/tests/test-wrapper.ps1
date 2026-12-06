@@ -10,6 +10,7 @@ $env:CODEX_WRAPPER_CONFIG = Join-Path $CodexWrapperConfigTestDir "codex-wrapper.
 
 $passed = 0
 $failed = 0
+$skipped = 0
 $total = 0
 
 function Test-Case {
@@ -21,8 +22,13 @@ function Test-Case {
         Write-Host "PASS" -ForegroundColor Green
         $script:passed++
     } catch {
-        Write-Host "FAIL: $_" -ForegroundColor Red
-        $script:failed++
+        if ("$_" -like "SKIP:*") {
+            Write-Host "$_" -ForegroundColor DarkYellow
+            $script:skipped++
+        } else {
+            Write-Host "FAIL: $_" -ForegroundColor Red
+            $script:failed++
+        }
     }
 }
 
@@ -63,6 +69,75 @@ function Invoke-WrapperSplit {
     }
 }
 
+# Pick a real model name for the cases that call the real codex with -Model.
+# Priority: $env:CODEX_TEST_MODEL, else the first ^gpt-[0-9] name reported by this
+# repo's list-codex-models.ps1. Returns $null (caller should SKIP) if none is found.
+function Get-TestModel {
+    if ($env:CODEX_TEST_MODEL) { return $env:CODEX_TEST_MODEL }
+    try {
+        $lister = Join-Path (Join-Path $ScriptDir "scripts") "list-codex-models.ps1"
+        $list = & powershell -ExecutionPolicy Bypass -NoProfile -File $lister 2>$null
+        if ($LASTEXITCODE -ne 0) { return $null }
+        $m = @($list | ForEach-Object { "$_".Trim() } | Where-Object { $_ -match '^gpt-[0-9]' }) | Select-Object -First 1
+        if ($m) { return $m }
+    } catch { }
+    return $null
+}
+
+function With-FakeCodex {
+    param(
+        [string]$ExitCodeToReturn,
+        [string]$OutputContent = "fake codex output",
+        [bool]$EmitStderrWarning = $false,
+        [bool]$EchoStdout = $false,
+        [int]$SleepSeconds = 0,
+        [scriptblock]$Body
+    )
+    $shimDir = Join-Path $env:TEMP "codex_fake_$(Get-Random)"
+    New-Item -ItemType Directory -Path $shimDir -Force | Out-Null
+    try {
+        # Build a .cmd that mimics codex enough for the wrapper:
+        #   - parses -o <file> and writes $OutputContent to it
+        #   - optionally writes a deprecation-style warning to stderr
+        #   - exits with $ExitCodeToReturn
+        $cmdLines = @(
+            '@echo off',
+            'setlocal enabledelayedexpansion',
+            'set OUTFILE=',
+            ':loop',
+            'if "%~1"=="" goto done',
+            'if "%~1"=="-o" (set OUTFILE=%~2 & shift & shift & goto loop)',
+            'shift',
+            'goto loop',
+            ':done',
+            ('if not "%OUTFILE%"=="" echo ' + $OutputContent + ' > "%OUTFILE%"')
+        )
+        if ($EchoStdout) {
+            # Real codex also prints its final message on stdout (issue #51).
+            $cmdLines += ('echo ' + $OutputContent)
+        }
+        if ($SleepSeconds -gt 0) {
+            # Simulate a hung codex: keep running after the partial stdout above.
+            $cmdLines += ('ping -n ' + ($SleepSeconds + 1) + ' 127.0.0.1 >nul')
+        }
+        if ($EmitStderrWarning) {
+            $cmdLines += 'echo deprecated: fake warning 1>&2'
+        }
+        $cmdLines += ('exit /b ' + $ExitCodeToReturn)
+        Set-Content -Path (Join-Path $shimDir "codex.cmd") -Value $cmdLines -Encoding ASCII
+
+        $origPath = $env:Path
+        try {
+            $env:Path = "$shimDir;$origPath"
+            & $Body
+        } finally {
+            $env:Path = $origPath
+        }
+    } finally {
+        Remove-Item $shimDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 Write-Host ""
 Write-Host "=== codex-wrapper.ps1 Tests ===" -ForegroundColor Cyan
 Write-Host ""
@@ -93,8 +168,11 @@ Test-Case "Returns output from codex exec" {
 }
 
 Test-Case "Supports custom model flag" {
-    $r = Invoke-Wrapper @("-Prompt", "Say OK", "-Model", "gpt-5.5")
-    Assert-Equal 0 $r.ExitCode "Should exit with code 0 with explicit model"
+    $testModel = Get-TestModel
+    if (-not $testModel) { throw "SKIP: no model available (set CODEX_TEST_MODEL or make list-codex-models return a gpt-N name)" }
+    Write-Host -NoNewline "(model: $testModel) "
+    $r = Invoke-Wrapper @("-Prompt", "Say OK", "-Model", $testModel)
+    Assert-Equal 0 $r.ExitCode "Should exit with code 0 with explicit model, output: $($r.Output)"
 }
 
 # --------------------------------------------------
@@ -143,11 +221,11 @@ $ConfPath = $env:CODEX_WRAPPER_CONFIG
 
 Test-Case "-SetModel writes config and exits 0" {
     if (Test-Path $script:ConfPath) { Remove-Item $script:ConfPath -Force }
-    $r = Invoke-Wrapper @("-SetModel", "gpt-5.5")
+    $r = Invoke-Wrapper @("-SetModel", "test-model-x")
     if ($r.ExitCode -ne 0) { throw "Expected exit 0, got $($r.ExitCode). Output: $($r.Output)" }
     if (-not (Test-Path $script:ConfPath)) { throw "Config file was not written" }
     $content = Get-Content $script:ConfPath -Raw
-    if ($content -notmatch '(?m)^model=gpt-5\.5\s*$') {
+    if ($content -notmatch '(?m)^model=test-model-x\s*$') {
         throw "Config does not contain expected model= line. Content: $content"
     }
 }
@@ -203,10 +281,10 @@ Test-Case "Prompt starting with -- is accepted (not treated as missing value)" {
 }
 
 Test-Case "-ShowModel reports config source after set" {
-    $null = Invoke-Wrapper @("-SetModel", "gpt-5.5")
+    $null = Invoke-Wrapper @("-SetModel", "test-model-x")
     $r = Invoke-Wrapper @("-ShowModel")
     if ($r.ExitCode -ne 0) { throw "Expected exit 0, got $($r.ExitCode)" }
-    if ($r.Output -notmatch 'model=gpt-5\.5.*source: config') {
+    if ($r.Output -notmatch 'model=test-model-x.*source: config') {
         throw "Expected config source, got: $($r.Output)"
     }
 }
@@ -248,11 +326,13 @@ Write-Host ""
 Write-Host "[Group 4b: Model announcement on stderr]" -ForegroundColor Yellow
 
 Test-Case "Emits MODEL: line on stderr when -Model is given" {
-    $r = Invoke-WrapperSplit @("-Prompt", "Say OK", "-Model", "gpt-5.5")
-    # PowerShell's 2> redirection prefixes the line with "powershell.exe :" wrapping,
-    # so match the MODEL token anywhere in stderr rather than requiring a clean line start.
-    if ($r.StdErr -notmatch 'MODEL:\s*gpt-5\.5') {
-        throw "Expected 'MODEL: gpt-5.5' on stderr, got: $($r.StdErr)"
+    With-FakeCodex -ExitCodeToReturn 0 -Body {
+        $r = Invoke-WrapperSplit @("-Prompt", "Say OK", "-Model", "test-model-x")
+        # PowerShell's 2> redirection prefixes the line with "powershell.exe :" wrapping,
+        # so match the MODEL token anywhere in stderr rather than requiring a clean line start.
+        if ($r.StdErr -notmatch 'MODEL:\s*test-model-x') {
+            throw "Expected 'MODEL: test-model-x' on stderr, got: $($r.StdErr)"
+        }
     }
 }
 
@@ -276,49 +356,6 @@ Write-Host "[Group 4c: Exit code propagation via fake codex shim]" -ForegroundCo
 # A throwaway directory is prepended to PATH; the shim there shadows the real
 # codex binary for the duration of the test.
 
-function With-FakeCodex {
-    param(
-        [string]$ExitCodeToReturn,
-        [string]$OutputContent = "fake codex output",
-        [bool]$EmitStderrWarning = $false,
-        [scriptblock]$Body
-    )
-    $shimDir = Join-Path $env:TEMP "codex_fake_$(Get-Random)"
-    New-Item -ItemType Directory -Path $shimDir -Force | Out-Null
-    try {
-        # Build a .cmd that mimics codex enough for the wrapper:
-        #   - parses -o <file> and writes $OutputContent to it
-        #   - optionally writes a deprecation-style warning to stderr
-        #   - exits with $ExitCodeToReturn
-        $cmdLines = @(
-            '@echo off',
-            'setlocal enabledelayedexpansion',
-            'set OUTFILE=',
-            ':loop',
-            'if "%~1"=="" goto done',
-            'if "%~1"=="-o" (set OUTFILE=%~2 & shift & shift & goto loop)',
-            'shift',
-            'goto loop',
-            ':done',
-            ('if not "%OUTFILE%"=="" echo ' + $OutputContent + ' > "%OUTFILE%"')
-        )
-        if ($EmitStderrWarning) {
-            $cmdLines += 'echo deprecated: fake warning 1>&2'
-        }
-        $cmdLines += ('exit /b ' + $ExitCodeToReturn)
-        Set-Content -Path (Join-Path $shimDir "codex.cmd") -Value $cmdLines -Encoding ASCII
-
-        $origPath = $env:Path
-        try {
-            $env:Path = "$shimDir;$origPath"
-            & $Body
-        } finally {
-            $env:Path = $origPath
-        }
-    } finally {
-        Remove-Item $shimDir -Recurse -Force -ErrorAction SilentlyContinue
-    }
-}
 
 Test-Case "Wrapper exit code matches fake codex exit 0" {
     With-FakeCodex -ExitCodeToReturn 0 -Body {
@@ -334,6 +371,38 @@ Test-Case "Wrapper exit code matches fake codex exit 42" {
         $r = Invoke-Wrapper @("-Prompt", "anything")
         if ($r.ExitCode -ne 42) {
             throw "Expected exit 42, got $($r.ExitCode). Output: $($r.Output)"
+        }
+    }
+}
+
+Test-Case "Answer appears once on stdout when codex also prints it on stdout (issue #51)" {
+    With-FakeCodex -ExitCodeToReturn 0 -OutputContent "DUP_ANSWER" -EchoStdout $true -Body {
+        $r = Invoke-WrapperSplit @("-Prompt", "anything")
+        if ($r.ExitCode -ne 0) { throw "Expected exit 0, got $($r.ExitCode)" }
+        $lines = @(($r.StdOut -split "`r?`n") | Where-Object { $_.Trim() })
+        if ($lines.Count -ne 1 -or $lines[0].Trim() -ne "DUP_ANSWER") {
+            throw "Expected exactly one DUP_ANSWER line, got: $($lines -join ' | ')"
+        }
+    }
+}
+
+Test-Case "Codex stdout is replayed on stderr when codex fails (issue #51)" {
+    With-FakeCodex -ExitCodeToReturn 5 -OutputContent "DUP_ANSWER" -EchoStdout $true -Body {
+        $r = Invoke-WrapperSplit @("-Prompt", "anything")
+        if ($r.ExitCode -ne 5) { throw "Expected exit 5, got $($r.ExitCode)" }
+        if ($r.StdErr -notmatch "Codex stdout:" -or $r.StdErr -notmatch "DUP_ANSWER") {
+            throw "stderr missing replay: $($r.StdErr)"
+        }
+    }
+}
+
+Test-Case "Timeout: partial codex stdout is replayed on stderr (issue #51)" {
+    With-FakeCodex -ExitCodeToReturn 0 -OutputContent "PARTIAL_OUT" -EchoStdout $true -SleepSeconds 30 -Body {
+        $r = Invoke-WrapperSplit @("-Prompt", "anything", "-Timeout", "2")
+        if ($r.ExitCode -ne 2) { throw "Expected exit 2, got $($r.ExitCode). stdout: $($r.StdOut) stderr: $($r.StdErr)" }
+        if ($r.StdOut -notmatch '\[CODEX_WRAPPER_ERROR\]') { throw "sentinel missing on stdout: $($r.StdOut)" }
+        if ($r.StdErr -notmatch "Codex stdout:" -or $r.StdErr -notmatch "PARTIAL_OUT") {
+            throw "stderr missing partial stdout: $($r.StdErr)"
         }
     }
 }
@@ -499,6 +568,21 @@ Test-Case "No context => stdin is empty" {
         $stdinBytes = (Get-Item $shim.StdinPath).Length
         if ($stdinBytes -ne 0) {
             throw "Expected empty stdin, got $stdinBytes bytes"
+        }
+    } finally { Remove-RecordingShim $shim }
+}
+
+Test-Case "Context on stdin has no leading BOM" {
+    $shim = New-RecordingShim
+    try {
+        $r = Invoke-WrapperWithShim -Shim $shim -Arguments @("-Prompt", "hi", "-Context", "BOM_PROBE_CONTEXT")
+        if ($r.ExitCode -ne 0) { throw "wrapper exited $($r.ExitCode): $($r.Output)" }
+        $bytes = [IO.File]::ReadAllBytes($shim.StdinPath)
+        if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+            throw "stdin starts with a UTF-8 BOM"
+        }
+        if ([Text.Encoding]::UTF8.GetString($bytes) -ne "BOM_PROBE_CONTEXT") {
+            throw "unexpected stdin: $([Text.Encoding]::UTF8.GetString($bytes))"
         }
     } finally { Remove-RecordingShim $shim }
 }
@@ -883,7 +967,7 @@ Remove-Item -LiteralPath $CodexWrapperConfigTestDir -Recurse -Force -ErrorAction
 
 Write-Host ""
 Write-Host "=== Results ===" -ForegroundColor Cyan
-Write-Host "Passed: $passed / $total" -ForegroundColor $(if ($failed -eq 0) { "Green" } else { "Red" })
+Write-Host "Passed: $passed / $total (skipped: $skipped)" -ForegroundColor $(if ($failed -eq 0) { "Green" } else { "Red" })
 if ($failed -gt 0) {
     Write-Host "Failed: $failed" -ForegroundColor Red
     exit 1

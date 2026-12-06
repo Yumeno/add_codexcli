@@ -9,6 +9,9 @@
 #   mirroring the safety dance in codex-wrapper.ps1.
 # - No JSON parser dependency beyond ConvertFrom-Json (built into PowerShell).
 #   If parsing fails, raw JSON is printed as a fallback.
+# - Known difference from list-codex-models.sh: this version parses the JSON
+#   and prints the raw output when parsing fails, whereas the sh version uses
+#   regex extraction that can still pick names out of malformed JSON.
 
 param(
     [switch]$Bundled,
@@ -95,7 +98,11 @@ if ($Json) {
 }
 
 # Best-effort name extraction via ConvertFrom-Json.
+# "slug" is the model name. "id"/"name" also appear on non-model objects
+# (e.g. service tiers {"id":"priority","name":"Fast"}), so they are only used
+# when no slug exists anywhere (older catalog shapes).
 $names = @()
+$slugs = @()
 try {
     $parsed = $raw | ConvertFrom-Json -ErrorAction Stop
 
@@ -108,7 +115,10 @@ try {
         }
         if ($Node -is [psobject]) {
             foreach ($prop in $Node.PSObject.Properties) {
-                if ($prop.Name -in @("id", "name", "slug") -and $prop.Value -is [string]) {
+                if ($prop.Name -eq "slug" -and $prop.Value -is [string]) {
+                    $script:slugs += $prop.Value
+                    $script:names += $prop.Value
+                } elseif ($prop.Name -in @("id", "name") -and $prop.Value -is [string]) {
                     $script:names += $prop.Value
                 } else {
                     Get-NamesRecursive $prop.Value
@@ -124,7 +134,8 @@ try {
     exit 0
 }
 
-$unique = $names | Sort-Object -Unique
+if ($slugs.Count -gt 0) { $names = $slugs }
+$unique = @($names | Sort-Object -Unique)
 if ($unique.Count -gt 0) {
     $unique | ForEach-Object { Write-Output $_ }
 } else {

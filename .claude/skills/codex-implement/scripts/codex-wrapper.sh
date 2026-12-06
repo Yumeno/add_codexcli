@@ -350,9 +350,13 @@ stage_attachments() {
 # --- Temp files (placed under the validated ASCII workdir) ---
 OUT_FILE=$(mktemp "$WORKDIR/codex_out_XXXXXX.txt")
 ERR_FILE=$(mktemp "$WORKDIR/codex_err_XXXXXX.txt")
+# codex also prints its final message on stdout (in addition to -o). We capture
+# it here instead of passing it through, so the wrapper's stdout carries the
+# answer exactly once (from OUT_FILE). It is replayed on stderr on failure.
+STDOUT_FILE=$(mktemp "$WORKDIR/codex_stdout_XXXXXX.txt")
 
 cleanup() {
-    rm -f "$OUT_FILE" "$ERR_FILE"
+    rm -f "$OUT_FILE" "$ERR_FILE" "$STDOUT_FILE"
     [[ -z "$MEDIA_DIR" || ! -d "$MEDIA_DIR" ]] || rm -rf -- "$MEDIA_DIR"
 }
 trap cleanup EXIT
@@ -387,6 +391,24 @@ done
 # may not.
 CODEX_ARGS+=(-- "$PROMPT")
 
+# Replay codex's captured stdout on stderr (debug aid for failure paths only).
+dump_codex_stdout() {
+    if [[ -s "$STDOUT_FILE" ]]; then
+        echo "Codex stdout:" >&2
+        cat "$STDOUT_FILE" >&2
+    fi
+}
+
+# Timeout path: show codex's own stderr (same "Stderr:" form as the other
+# failure paths) and whatever stdout it produced before being killed.
+dump_timeout_debug() {
+    if [[ -s "$ERR_FILE" ]]; then
+        echo "Stderr:" >&2
+        cat "$ERR_FILE" >&2
+    fi
+    dump_codex_stdout
+}
+
 # --- Execute with timeout ---
 # When context is present, feed it via stdin using process substitution rather
 # than a pipeline. A pipeline would put `codex` on the RHS of `|`, and under
@@ -395,20 +417,22 @@ CODEX_ARGS+=(-- "$PROMPT")
 # issues: codex's exit is the command's exit.
 run_codex() {
     if [[ "$HAS_CONTEXT" -eq 1 ]]; then
-        "$@" codex "${CODEX_ARGS[@]}" 2>"$ERR_FILE" < <(printf '%s' "$CONTEXT")
+        "$@" codex "${CODEX_ARGS[@]}" >"$STDOUT_FILE" 2>"$ERR_FILE" < <(printf '%s' "$CONTEXT")
     else
-        "$@" codex "${CODEX_ARGS[@]}" 2>"$ERR_FILE" </dev/null
+        "$@" codex "${CODEX_ARGS[@]}" >"$STDOUT_FILE" 2>"$ERR_FILE" </dev/null
     fi
 }
 
 if command -v timeout &>/dev/null; then
     run_codex timeout "${TIMEOUT}s" || CODEX_EXIT=$?
     if [[ $CODEX_EXIT -eq 124 ]]; then
+        dump_timeout_debug
         die 2 "Codex CLI timed out after ${TIMEOUT}s"
     fi
 elif command -v gtimeout &>/dev/null; then
     run_codex gtimeout "${TIMEOUT}s" || CODEX_EXIT=$?
     if [[ $CODEX_EXIT -eq 124 ]]; then
+        dump_timeout_debug
         die 2 "Codex CLI timed out after ${TIMEOUT}s"
     fi
 else
@@ -433,6 +457,7 @@ if [[ -f "$OUT_FILE" ]]; then
             echo "Stderr:" >&2
             cat "$ERR_FILE" >&2
         fi
+        dump_codex_stdout
         exit 1
     fi
 else
@@ -442,6 +467,7 @@ else
         echo "Stderr:" >&2
         cat "$ERR_FILE" >&2
     fi
+    dump_codex_stdout
     exit 1
 fi
 
@@ -452,6 +478,7 @@ fi
 if [[ $CODEX_EXIT -ne 0 ]]; then
     printf '%s %s\n' "$ERROR_SENTINEL" "Codex CLI exited with non-zero status: $CODEX_EXIT"
     echo "Error: Codex CLI exited with non-zero status: $CODEX_EXIT" >&2
+    dump_codex_stdout
     exit $CODEX_EXIT
 fi
 

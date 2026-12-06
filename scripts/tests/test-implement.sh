@@ -169,8 +169,8 @@ case_bom_task() {
 }
 case_model_passthrough() {
     new_repo; export FAKE_MODE=ok
-    run_impl --repo "$ROOT" --task-file "$TASK" --model gpt-5.5 --timeout 60
-    [[ $IMPL_CODE -eq 0 ]] && [[ "$(cat "$FAKE_DIR/argv.txt")" == *"-m gpt-5.5 "* ]]
+    run_impl --repo "$ROOT" --task-file "$TASK" --model test-model-x --timeout 60
+    [[ $IMPL_CODE -eq 0 ]] && [[ "$(cat "$FAKE_DIR/argv.txt")" == *"-m test-model-x "* ]]
 }
 case_commit_violation() {
     new_repo; export FAKE_MODE=commit
