@@ -323,7 +323,23 @@ Codex 自身に直接作成・編集させます。Claude 側のトークン消�
   powershell -ExecutionPolicy Bypass -NoProfile -File scripts/codex-implement.ps1 -Repo "C:/path/to/repo" -TaskFile "C:/path/to/task.txt"
   ```
   終了コードは、0 = 成功、1 = 事前確認などの失敗（Codex は呼ばれていない）、2 = 検収で違反を
-  検出、3 = Codex の呼び出しが失敗（違反は無い）、4 = 検収自体が失敗
+  検出、3 = Codex の呼び出しが失敗（違反は無い）、4 = 検収自体が失敗、
+  6 = 実行中に git の動作を左右するファイルが変わった（検収を含む git コマンドを実行せずに止まる）、
+  7 = 実行前のガードの記録に失敗した（Codex は呼ばれていない）
+- **git 実行ガード**: git の動作を左右するファイル（`.git/config`、`config.worktree`、`commondir`、
+  worktree の `.git` ファイル、`hooks/*`、`include.path` / `includeIf.*.path` で読み込まれるファイル）が
+  変わると、次の git コマンドが任意のコードを実行し得る。helper は Codex の実行前にこれらの状態を、
+  実行後に同じ範囲を、git を呼ばずにファイルを直接読んで記録・比較する。変化があれば検収を含む
+  git コマンドを一切実行せずに終了コード 6 で止まる（最終行は `verify=skipped`）。
+  hook は `.git/hooks` に加え、config に書かれた `core.hooksPath` のすべての値（優先順位は
+  評価しない）の指す先も対象で、hook のディレクトリが symlink / junction ならその先の中身も
+  記録する。sh 版は実行ビットも記録する（ps1 版は Windows に実行ビットが無いため記録しない）。
+  そのため、タスクが `core.hooksPath` の指す作業ツリー内のファイルを正当に編集した場合も
+  終了コード 6 で止まる（意図した動作で、ユーザーが手で確かめる）。
+  記録できないもの（解釈できない config、未対応の include / `core.hooksPath` のパス形式など）があれば、Codex を呼ばずに終了コード 7 で止まる。グローバル・
+  システムの gitconfig と環境変数は対象外。Codex の `workspace-write` sandbox が `.git/config` などへの書き込みを
+  拒否することは確かめているが、sandbox の挙動が環境や版で違っても、またリポジトリの外にある
+  include の対象でも、効くようにするための多層防御である
 - **安全制約の付与**: Codex へ渡す仕様書の先頭には、`scripts/codex-implement-safety.txt` の
   文面（`.git/`・`.env`・認証情報に触らない、git 操作をしない、など）を helper が必ず付ける。
   これは指示であって、技術的な強制ではない

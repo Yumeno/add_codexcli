@@ -41,7 +41,9 @@ helperはCodexを `workspace-write` のsandboxで、対象リポジトリを作�
 
 1. `--- codex response ---` の後: Codexの応答。行頭 `[CODEX_WRAPPER_ERROR]` の行があれば、応答ではなく呼び出しの失敗。
 2. `--- verification ---` の後: `codex-verify` のcheckの出力（`HEAD` / ブランチの一致、保護対象ファイルのハッシュ比較、`git status --porcelain=v1 --untracked-files=all` と `git diff HEAD --stat` のサマリ）。Codexの呼び出しが失敗したときも実行される。
-3. 最終行: `[CODEX_IMPLEMENT_RESULT] codex=<ok|failed(exit=N)> verify=<ok|violation|error>`
+3. 最終行: `[CODEX_IMPLEMENT_RESULT] codex=<ok|failed(exit=N)> verify=<ok|violation|error|skipped>`
+
+helperはCodexの実行の前後で、gitの動作を左右するファイル（`.git/config`、`config.worktree`、`commondir`、worktreeの `.git` ファイル、`hooks/*`、`include.path` / `includeIf.*.path` で読み込まれるファイル）の状態を、gitを呼ばずにファイルを直接読んで記録・比較する（git実行ガード）。これらが変わると次のgitコマンドが任意のコードを実行し得るため、変化があれば検収を含むgitコマンドを一切実行せずに止まる（終了コード6）。hookは `.git/hooks` に加え、configの `core.hooksPath` のすべての値の指す先も対象（優先順位は評価しない）で、sh版は実行ビットも見る。そのため、タスクが `core.hooksPath` の指す作業ツリー内のファイルを正当に編集した場合も終了コード6になる（意図した動作。ユーザーが手で確かめる）。グローバル・システムのgitconfigと環境変数は対象外。
 
 | 終了コード | 意味 |
 |---|---|
@@ -50,6 +52,10 @@ helperはCodexを `workspace-write` のsandboxで、対象リポジトリを作�
 | 2 | 検収で違反を検出（`[CODEX_VERIFY_VIOLATION]`） |
 | 3 | Codexの呼び出しが失敗。検収に違反は無い |
 | 4 | 検収自体が失敗（`[CODEX_VERIFY_ERROR]`） |
+| 6 | 実行中にgitの動作を左右するファイルが変わった（`[CODEX_GIT_CONFIG_CHANGED]`、`verify=skipped`）。検収は行っていない |
+| 7 | 実行前のガードの記録に失敗した（`[CODEX_GIT_GUARD_FAILED]`）。Codexは呼ばれていない。結果行は出ない |
+
+終了コード6のとき: `[CODEX_GIT_CONFIG_CHANGED]` の行とstderrの `git guard:` の行に、変わったファイルの一覧が出る。**そのリポジトリでgitコマンドを一切実行しない**（`git status`、`git diff`、ロールバックのコマンドを含む。変わったファイルの内容次第で、gitの実行が任意のコードの実行につながり得る）。一覧をそのままユーザーへ報告し、ユーザー自身が中身を確かめるまで検収・照合・ロールバック案内へ進まずに止まる。終了コード7のときはCodexは呼ばれていない。記録できなかった理由をそのまま伝える。
 
 ## 独立検収
 

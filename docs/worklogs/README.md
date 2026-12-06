@@ -10,6 +10,7 @@ Issueに紐づかない作業は、`issue-NN`を作業内容を表す短い識�
 
 ## 記録一覧
 
+- [2026-12-06 Issue #53 codex-implement の git 実行ガード](2026-12-06-issue-53-git-guard.md)
 - [2026-12-06 Issue #51 wrapper の重複出力、モデル名の固定、ほか](2026-12-06-issue-51-wrapper-dup-and-model-names.md)
 - [2026-12-06 Issue #49 codex-implement の helper 化](2026-12-06-issue-49-implement-helper.md)
 - [2026-12-06 Issue #47 `-Cd` でリポジトリを直接読ませるときの事前確認と前後比較](2026-12-06-issue-47-cd-read-guard.md)
