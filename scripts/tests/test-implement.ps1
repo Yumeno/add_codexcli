@@ -48,6 +48,8 @@ function New-Repo {
     & git -C $Root commit -qm initial
     [IO.File]::WriteAllText($Task, "TASK_MARKER_XYZ do something`n", $Utf8NoBom)
     $env:FAKE_MODE = "ok"
+    foreach ($v in "FAKE_TARGET", "FAKE_TEXT", "FAKE_EXIT", "GIT_SHIM_TRIGGER") { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
+    Remove-Item (Join-Path $Base "wt") -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 function Invoke-Impl {
@@ -104,9 +106,11 @@ switch ($env:FAKE_MODE) {
     "commit" { [IO.File]::WriteAllText($nf, "new`n", $u); & git add new_file.txt; & git commit -qm fake }
     "fail"   { [IO.File]::WriteAllText($nf, "new`n", $u) }
     "env"    { [IO.File]::WriteAllText((Join-Path $cd ".env"), "SECRET=1`n", $u) }
+    "append" { [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($env:FAKE_TARGET)); [IO.File]::AppendAllText($env:FAKE_TARGET, ($env:FAKE_TEXT + "`n"), $u) }
 }
 [IO.File]::WriteAllText($out, "fake codex done`n", $u)
 if ($env:FAKE_MODE -eq "fail") { exit 3 }
+if ($env:FAKE_EXIT) { exit ([int]$env:FAKE_EXIT) }
 exit 0
 '@
     [IO.File]::WriteAllText($fakePs1, $fakeBody, (New-Object Text.UTF8Encoding($true)))
@@ -320,12 +324,220 @@ exit 0
         if ($r.Code -ne 2 -or $r.Out -notmatch "\[CODEX_VERIFY_VIOLATION\]") { throw "exit $($r.Code): $($r.Out)" }
         Assert-NoLeftovers
     }
+
+    # --- Git execution guard ---
+    # A git shim (git.cmd, first on PATH during guard runs) logs every git call made once GIT_SHIM_TRIGGER
+    # contains the marker, i.e. once the fake codex has written it. Any log entry means git ran after the change.
+    $Marker = "fake-change-marker"
+    $GitShim = Join-Path $Base "gitshim"
+    New-Item -ItemType Directory -Path $GitShim -Force | Out-Null
+    $realGit = (Get-Command git -CommandType Application | Select-Object -First 1).Source
+    $shimBody = "@echo off`r`n" +
+        "if defined GIT_SHIM_TRIGGER if exist `"%GIT_SHIM_TRIGGER%`" findstr /c:`"$Marker`" `"%GIT_SHIM_TRIGGER%`" >nul 2>&1 && echo %* >>`"%FAKE_DIR%\git_after.log`"`r`n" +
+        "`"$realGit`" %*`r`nexit /b %ERRORLEVEL%`r`n"
+    [IO.File]::WriteAllText((Join-Path $GitShim "git.cmd"), $shimBody, [Text.Encoding]::ASCII)
+    $GitAfterLog = Join-Path $FakeDir "git_after.log"
+
+    function Invoke-GuardImpl {
+        param([string[]]$Arguments)
+        $old = $env:Path
+        $env:Path = "$GitShim;$old"
+        try { return (Invoke-Impl $Arguments) } finally { $env:Path = $old }
+    }
+    function Assert-GuardStopped {
+        param($r, [string]$ErrPattern, [string]$LastLine)
+        if ($r.Code -ne 6) { throw "expected exit 6, got $($r.Code): $($r.Out) $($r.Err)" }
+        if ($r.Out -notmatch "\[CODEX_GIT_CONFIG_CHANGED\]") { throw "sentinel missing: $($r.Out)" }
+        if ((Get-LastLine $r) -ne $LastLine) { throw "last line: $(Get-LastLine $r)" }
+        if ($r.Out -match "--- verification ---" -or $r.Out -match "--- git status") { throw "verification ran: $($r.Out)" }
+        # PowerShell 5.1 wraps redirected native stderr into an error record at the console width; undo the wrapping
+        $errFlat = $r.Err -replace "[\r\n]+", ""
+        if ($errFlat -notmatch [regex]::Escape($ErrPattern)) { throw "stderr lacks '$ErrPattern': $($r.Err)" }
+        if (-not (Test-CodexCalled)) { throw "fake codex was not called" }
+        Assert-NoLeftovers
+        if (Test-Path $GitAfterLog) { throw "git ran after the change: $([IO.File]::ReadAllText($GitAfterLog))" }
+        # positive control: the shim really logs once the marker is present
+        $old = $env:Path
+        try { $env:Path = "$GitShim;$old"; & git --version | Out-Null } finally { $env:Path = $old }
+        if (-not (Test-Path $GitAfterLog)) { throw "git shim does not log (control failed)" }
+    }
+    $ResultSkipped = "[CODEX_IMPLEMENT_RESULT] codex=ok verify=skipped"
+    $MarkerCfg = "[user]`n`tname = $Marker"
+
+    Test-Case "guard: .git/config change stops with exit 6, no git run" {
+        New-Repo
+        $cfg = Join-Path $Root ".git\config"
+        $env:FAKE_MODE = "append"; $env:FAKE_TARGET = $cfg; $env:FAKE_TEXT = $MarkerCfg; $env:GIT_SHIM_TRIGGER = $cfg
+        $r = Invoke-GuardImpl @("-Repo", $Root, "-TaskFile", $Task)
+        Assert-GuardStopped $r "modified: $cfg" $ResultSkipped
+    }
+    Test-Case "guard: new hook stops with exit 6" {
+        New-Repo
+        $hook = Join-Path $Root ".git\hooks\post-checkout"
+        $env:FAKE_MODE = "append"; $env:FAKE_TARGET = $hook; $env:FAKE_TEXT = $Marker; $env:GIT_SHIM_TRIGGER = $hook
+        $r = Invoke-GuardImpl @("-Repo", $Root, "-TaskFile", $Task)
+        Assert-GuardStopped $r "added: $hook" $ResultSkipped
+    }
+    function New-IncludeRepo {
+        New-Repo
+        [IO.File]::WriteAllText((Join-Path $Root "inc.cfg"), "[user]`n`tname = included-original`n")
+        & git -C $Root add inc.cfg; & git -C $Root commit -qm inc
+        & git -C $Root config --add include.path ../inc.cfg
+    }
+    Test-Case "guard: changed include target in the working tree stops with exit 6" {
+        New-IncludeRepo
+        $inc = Join-Path $Root "inc.cfg"
+        $env:FAKE_MODE = "append"; $env:FAKE_TARGET = $inc; $env:FAKE_TEXT = "[user]`n`temail = $Marker"; $env:GIT_SHIM_TRIGGER = $inc
+        $r = Invoke-GuardImpl @("-Repo", $Root, "-TaskFile", $Task)
+        Assert-GuardStopped $r "inc.cfg" $ResultSkipped
+        if ($r.Err -notmatch "modified: ") { throw "no 'modified:' in stderr: $($r.Err)" }
+    }
+    Test-Case "guard: unchanged include target passes (exit 0)" {
+        New-IncludeRepo; $env:FAKE_MODE = "ok"
+        $r = Invoke-GuardImpl @("-Repo", $Root, "-TaskFile", $Task)
+        if ($r.Code -ne 0 -or (Get-LastLine $r) -ne "[CODEX_IMPLEMENT_RESULT] codex=ok verify=ok") { throw "exit $($r.Code): $($r.Out) $($r.Err)" }
+        if ($r.Out -match "\[CODEX_GIT_") { throw "guard sentinel printed: $($r.Out)" }
+    }
+    Test-Case "guard: codex failure plus change reports failed(exit=5) verify=skipped" {
+        New-Repo
+        $cfg = Join-Path $Root ".git\config"
+        $env:FAKE_MODE = "append"; $env:FAKE_EXIT = "5"; $env:FAKE_TARGET = $cfg; $env:FAKE_TEXT = $MarkerCfg; $env:GIT_SHIM_TRIGGER = $cfg
+        $r = Invoke-GuardImpl @("-Repo", $Root, "-TaskFile", $Task)
+        Assert-GuardStopped $r "modified: " "[CODEX_IMPLEMENT_RESULT] codex=failed(exit=5) verify=skipped"
+    }
+    Test-Case "guard: unresolvable include before the run is exit 7, Codex not called" {
+        New-Repo
+        & git -C $Root config --add include.path '%(prefix)/nonexistent-guard-test.cfg'
+        & git -C $Root status --porcelain | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "git itself rejects the include, so preflight would fail first" }
+        $env:FAKE_MODE = "ok"
+        $r = Invoke-GuardImpl @("-Repo", $Root, "-TaskFile", $Task)
+        if ($r.Code -ne 7) { throw "expected exit 7, got $($r.Code): $($r.Out) $($r.Err)" }
+        if ($r.Out -notmatch "\[CODEX_GIT_GUARD_FAILED\]") { throw "sentinel missing: $($r.Out)" }
+        if ($r.Out -match "\[CODEX_IMPLEMENT_RESULT\]" -or $r.Out -match "--- codex response ---") { throw "unexpected output: $($r.Out)" }
+        if ($r.Err -notmatch "git guard") { throw "stderr: $($r.Err)" }
+        if (Test-CodexCalled) { throw "fake codex was called" }
+        Assert-NoLeftovers
+    }
+    Test-Case "guard: worktree (.git file) normal run passes" {
+        New-Repo
+        $wt = Join-Path $Base "wt"
+        & git -C $Root worktree add -q -b wt $wt
+        if ($LASTEXITCODE -ne 0) { throw "SKIP: git worktree add failed" }
+        if (-not [IO.File]::Exists((Join-Path $wt ".git"))) { throw ".git is not a file in the worktree" }
+        $env:FAKE_MODE = "ok"
+        $r = Invoke-GuardImpl @("-Repo", $wt, "-TaskFile", $Task)
+        if ($r.Code -ne 0 -or (Get-LastLine $r) -ne "[CODEX_IMPLEMENT_RESULT] codex=ok verify=ok") { throw "exit $($r.Code): $($r.Out) $($r.Err)" }
+    }
+    Test-Case "guard: worktree run stops when the common config changes" {
+        New-Repo
+        $wt = Join-Path $Base "wt"
+        & git -C $Root worktree add -q -b wt $wt
+        if ($LASTEXITCODE -ne 0) { throw "SKIP: git worktree add failed" }
+        $cfg = Join-Path $Root ".git\config"
+        $env:FAKE_MODE = "append"; $env:FAKE_TARGET = $cfg; $env:FAKE_TEXT = $MarkerCfg; $env:GIT_SHIM_TRIGGER = $cfg
+        $r = Invoke-GuardImpl @("-Repo", $wt, "-TaskFile", $Task)
+        Assert-GuardStopped $r "modified: " $ResultSkipped
+    }
+
+    # --- hooks outside .git/hooks (core.hooksPath) and links ---
+    function New-HooksPathRepo {
+        New-Repo
+        $d = Join-Path $Root ".githooks"; New-Item -ItemType Directory $d | Out-Null
+        [IO.File]::WriteAllText((Join-Path $d "pre-commit"), "#!/bin/sh`nexit 0`n")
+        & git -C $Root add .githooks; & git -C $Root commit -qm hooks
+        & git -C $Root config core.hooksPath .githooks
+    }
+    function Assert-Exit7 {
+        param($r)
+        if ($r.Code -ne 7) { throw "expected exit 7, got $($r.Code): $($r.Out) $($r.Err)" }
+        if ($r.Out -notmatch "\[CODEX_GIT_GUARD_FAILED\]" -or $r.Out -match "\[CODEX_IMPLEMENT_RESULT\]") { throw "output: $($r.Out)" }
+        if (Test-CodexCalled) { throw "fake codex was called" }
+        Assert-NoLeftovers
+    }
+    Test-Case "guard: new hook under core.hooksPath stops with exit 6" {
+        New-HooksPathRepo
+        $t = Join-Path $Root ".githooks\post-checkout"
+        $env:FAKE_MODE = "append"; $env:FAKE_TARGET = $t; $env:FAKE_TEXT = $Marker; $env:GIT_SHIM_TRIGGER = $t
+        $r = Invoke-GuardImpl @("-Repo", $Root, "-TaskFile", $Task)
+        Assert-GuardStopped $r "added: $t" $ResultSkipped
+    }
+    Test-Case "guard: modified hook under core.hooksPath stops with exit 6" {
+        New-HooksPathRepo
+        $t = Join-Path $Root ".githooks\pre-commit"
+        $env:FAKE_MODE = "append"; $env:FAKE_TARGET = $t; $env:FAKE_TEXT = "# $Marker"; $env:GIT_SHIM_TRIGGER = $t
+        $r = Invoke-GuardImpl @("-Repo", $Root, "-TaskFile", $Task)
+        Assert-GuardStopped $r "modified: $t" $ResultSkipped
+    }
+    Test-Case "guard: untouched core.hooksPath passes (exit 0)" {
+        New-HooksPathRepo; $env:FAKE_MODE = "ok"
+        $r = Invoke-GuardImpl @("-Repo", $Root, "-TaskFile", $Task)
+        if ($r.Code -ne 0 -or (Get-LastLine $r) -ne "[CODEX_IMPLEMENT_RESULT] codex=ok verify=ok") { throw "exit $($r.Code): $($r.Out) $($r.Err)" }
+        if ($r.Out -match "\[CODEX_GIT_") { throw "guard sentinel printed: $($r.Out)" }
+    }
+    Test-Case "guard: core.hooksPath to a missing dir created by codex stops with exit 6" {
+        New-Repo; & git -C $Root config core.hooksPath .nohooks
+        $t = Join-Path $Root ".nohooks\post-checkout"
+        $env:FAKE_MODE = "append"; $env:FAKE_TARGET = $t; $env:FAKE_TEXT = $Marker; $env:GIT_SHIM_TRIGGER = $t
+        $r = Invoke-GuardImpl @("-Repo", $Root, "-TaskFile", $Task)
+        Assert-GuardStopped $r (Join-Path $Root ".nohooks") $ResultSkipped
+    }
+    Test-Case "guard: unresolvable core.hooksPath is exit 7, Codex not called" {
+        # (~user/ makes git itself fail in preflight, so %(prefix)/ is used: git accepts it, the guard does not)
+        New-Repo; & git -C $Root config core.hooksPath '%(prefix)/nonexistent-hooks'
+        $env:FAKE_MODE = "ok"
+        Assert-Exit7 (Invoke-GuardImpl @("-Repo", $Root, "-TaskFile", $Task))
+    }
+    Test-Case "guard: core.hooksPath found through an include is guarded" {
+        New-Repo
+        $d = Join-Path $Root ".githooks"; New-Item -ItemType Directory $d | Out-Null
+        [IO.File]::WriteAllText((Join-Path $d "pre-commit"), "#!/bin/sh`nexit 0`n")
+        [IO.File]::WriteAllText((Join-Path $Root "inc.cfg"), "[core]`n`thooksPath = .githooks`n")
+        & git -C $Root add .githooks inc.cfg; & git -C $Root commit -qm hooks
+        & git -C $Root config --add include.path ../inc.cfg
+        $t = Join-Path $Root ".githooks\pre-commit"
+        $env:FAKE_MODE = "append"; $env:FAKE_TARGET = $t; $env:FAKE_TEXT = "# $Marker"; $env:GIT_SHIM_TRIGGER = $t
+        $r = Invoke-GuardImpl @("-Repo", $Root, "-TaskFile", $Task)
+        Assert-GuardStopped $r "modified: $t" $ResultSkipped
+    }
+    function New-JunctionHooksRepo {
+        New-Repo
+        $real = Join-Path $Base "realhooks"
+        if ([IO.Directory]::Exists($real)) { Remove-Item $real -Recurse -Force }
+        New-Item -ItemType Directory $real | Out-Null
+        [IO.File]::WriteAllText((Join-Path $real "pre-commit"), "#!/bin/sh`nexit 0`n")
+        $hooks = Join-Path $Root ".git\hooks"
+        Remove-Item $hooks -Recurse -Force
+        try { New-Item -ItemType Junction -Path $hooks -Target $real -ErrorAction Stop | Out-Null }
+        catch { throw "SKIP: junctions are not available" }
+        return $real
+    }
+    Test-Case "guard: change behind a junctioned hooks directory stops with exit 6" {
+        $real = New-JunctionHooksRepo
+        $hooks = Join-Path $Root ".git\hooks"
+        try {
+            $t = Join-Path $real "pre-commit"
+            $env:FAKE_MODE = "append"; $env:FAKE_TARGET = $t; $env:FAKE_TEXT = "# $Marker"; $env:GIT_SHIM_TRIGGER = $t
+            $r = Invoke-GuardImpl @("-Repo", $Root, "-TaskFile", $Task)
+        } finally { if ([IO.Directory]::Exists($hooks)) { [IO.Directory]::Delete($hooks) } }
+        Assert-GuardStopped $r "modified: $(Join-Path $hooks 'pre-commit')" $ResultSkipped
+    }
+    Test-Case "guard: untouched junctioned hooks directory passes (exit 0)" {
+        $real = New-JunctionHooksRepo
+        $hooks = Join-Path $Root ".git\hooks"
+        try {
+            $env:FAKE_MODE = "ok"
+            $r = Invoke-GuardImpl @("-Repo", $Root, "-TaskFile", $Task)
+        } finally { if ([IO.Directory]::Exists($hooks)) { [IO.Directory]::Delete($hooks) } }
+        if ($r.Code -ne 0 -or (Get-LastLine $r) -ne "[CODEX_IMPLEMENT_RESULT] codex=ok verify=ok") { throw "exit $($r.Code): $($r.Out) $($r.Err)" }
+    }
 } finally {
     $env:TEMP = $OrigTemp
     $env:TMP = $OrigTmp
     $env:Path = $OrigPath
     Remove-Item Env:FAKE_MODE -ErrorAction SilentlyContinue
     Remove-Item Env:FAKE_DIR -ErrorAction SilentlyContinue
+    foreach ($v in "FAKE_TARGET", "FAKE_TEXT", "FAKE_EXIT", "GIT_SHIM_TRIGGER") { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
     Remove-Item Env:CODEX_WRAPPER_CONFIG -ErrorAction SilentlyContinue
     Remove-Item $Base -Recurse -Force -ErrorAction SilentlyContinue
 }

@@ -142,7 +142,16 @@ helper の出力は次の順に並ぶ（tool result は stdout / stderr の混�
    それは Codex の応答ではなく **呼び出しの失敗**
 2. `--- verification ---` の後: `codex-verify` の check の出力。Codex の呼び出しが失敗した
    ときも実行される
-3. 最終行: `[CODEX_IMPLEMENT_RESULT] codex=<ok|failed(exit=N)> verify=<ok|violation|error>`
+3. 最終行: `[CODEX_IMPLEMENT_RESULT] codex=<ok|failed(exit=N)> verify=<ok|violation|error|skipped>`
+
+helper は Codex の実行の前後で、git の動作を左右するファイル（`.git/config`、`config.worktree`、
+`commondir`、worktree の `.git` ファイル、`hooks/*`、`include.path` / `includeIf.*.path` で
+読み込まれるファイル）の状態を、git を呼ばずにファイルを直接読んで記録・比較する（git 実行ガード）。
+これらが変わると、次の git コマンドが任意のコードを実行し得るため、変化があれば検収を含む
+git コマンドを一切実行せずに止まる（終了コード 6）。hook は `.git/hooks` に加え、config の
+`core.hooksPath` のすべての値の指す先も対象（優先順位は評価しない）で、sh 版は実行ビットも見る。
+そのため、タスクが `core.hooksPath` の指す作業ツリー内のファイルを正当に編集した場合も終了コード 6
+になる（意図した動作。ユーザーが手で確かめる）。グローバル・システムの gitconfig と環境変数は対象外。
 
 | 終了コード | 意味 | 扱い |
 |---|---|---|
@@ -151,6 +160,21 @@ helper の出力は次の順に並ぶ（tool result は stdout / stderr の混�
 | 2 | 検収で違反を検出（`[CODEX_VERIFY_VIOLATION]`） | **最優先で警告** し、手順 5.4 の分岐に従う |
 | 3 | Codex の呼び出しが失敗。検収に違反は無い | 失敗として提示する。途中まで書かれた変更が残っていないか、check の status を確かめて伝える |
 | 4 | 検収自体が失敗（`[CODEX_VERIFY_ERROR]`） | Codex の作業結果の良否は判定できていないことを明示し、原因を報告する |
+| 6 | 実行中に git の動作を左右するファイルが変わった（`[CODEX_GIT_CONFIG_CHANGED]`）。検収は行っていない（`verify=skipped`） | 下記「終了コード 6 のとき」に従い、**止まってユーザーへ報告する** |
+| 7 | 実行前のガードの記録に失敗した（`[CODEX_GIT_GUARD_FAILED]`）。Codex は呼ばれていない。結果行は出ない | 理由（`[CODEX_GIT_GUARD_FAILED]` の行）をユーザーへ伝える |
+
+#### 終了コード 6 のとき
+
+`[CODEX_GIT_CONFIG_CHANGED]` の行と stderr の `git guard:` の行に、変わったファイルの一覧が出る。
+
+- **そのリポジトリで git コマンドを一切実行しない。** `git status`、`git diff`、手順 5.4 のロールバック
+  コマンドを含む。変わったファイルの内容次第で、git の実行が任意のコードの実行につながり得る
+- 変わったファイルの一覧をそのままユーザーへ報告し、**ユーザー自身が中身を確かめるまで** 次へ進まない
+  （手順 5 の検収・照合・ロールバック案内はしない）
+- 作業ツリーは Codex の実行後のまま残っている。Codex の応答と変更されたファイルの一覧だけを伝える
+
+終了コード 7 のときは Codex は呼ばれていない。記録できなかった理由
+（読めない・解釈できない config、未対応の include パス形式、など）をそのまま伝える。
 
 終了コード 1・3 のときの提示例:
 
