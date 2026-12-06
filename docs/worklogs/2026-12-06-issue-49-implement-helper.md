@@ -124,18 +124,37 @@ helper は常に `workspace-write` で呼ぶ。`danger-full-access` を helper �
   初版、1 回目の修正後、2 回目の修正後に各 1 件、計 3 件。すべて終了コード 0、
   `codex=ok verify=ok`、check の status に作成したファイルだけが出た
 
-`test-wrapper` は、wrapper を変更していないため、この PR の検証には含めていない。
-サブエージェントが初版の時点で実行したところ `.sh` 版 3 件、`.ps1` 版 2 件が失敗した。
-同じ失敗が変更前にも出るかは確かめていない (下の「残課題」)。
+### WSL (Linux) での検証 (PR 作成後に追加)
+
+環境: WSL2 の Ubuntu 24.04、git 2.43.0、codex-cli 0.174.0 (Windows 側の 0.155.1 とは版が違う)。
+リポジトリは Windows 側の作業ツリーを `/mnt/c/` 経由で使った。
+
+- `test-implement.sh`: 23 / 23 (symlink のケースも実行された)
+- `test-verify.sh`: 25 / 25
+- `test-wrapper.sh`: 53 / 54。失敗は "Supports custom model flag" の 1 件で、テストが固定で
+  指定するモデル名 `gpt-5.5` が現在のアカウントで使えないため (wrapper を単体で呼んで
+  エラー文を確認した)
+- bash 版 helper を実物の Codex で実行 (1 件、`/tmp` 下の使い捨てリポジトリ、「ファイルを
+  1 つ新規作成する」タスク): 終了コード 0、`codex=ok verify=ok`、check の status に作成した
+  ファイルだけが出た。仕様書の一時ファイルは残っていなかった
+
+この実行で、`--- codex response ---` の後に Codex の応答が 2 回続けて出た。
+`codex-wrapper.sh` を単体で呼んでも同じく 2 回出たので、helper ではなく wrapper 側の動きである。
+この PR では wrapper を変更しないため、issue #51 に記録した。
+
+### Windows での `test-wrapper`
+
+wrapper を変更していないため、この PR の検証には含めていない。サブエージェントが初版の時点で
+実行したところ `.sh` 版 3 件、`.ps1` 版 2 件が失敗した。同じ失敗が変更前にも出るかは
+確かめていない (下の「残課題」)。
 
 ## 確かめていないこと
 
-- bash 版の helper を実物の Codex で通すこと (bash 版は偽の `codex` でのテストのみ)
-- Linux / macOS での動作
+- macOS での動作
 - 実物の Codex が違反 (コミットなど) をした場合の動き (偽の `codex` でのテストのみ)
 - 一時ファイルの削除に失敗した場合の動き (テストなし)
-- 実物の Codex での実行は単純なタスク 3 件だけで、時間のかかるタスクや失敗するタスクは
-  試していない
+- 実物の Codex での実行は単純なタスクだけ (Windows 3 件、WSL 1 件) で、時間のかかるタスクや
+  失敗するタスクは試していない
 
 ## 既知の限界
 
@@ -147,8 +166,9 @@ helper は常に `workspace-write` で呼ぶ。`danger-full-access` を helper �
 
 ## 残課題
 
-- `test-wrapper` の失敗 (`.sh` 3 件、`.ps1` 2 件) の原因の確認。サブエージェントの報告では、
-  実物の `codex` を呼ぶケースが Git Bash から起動できないこと、`codex-wrapper.ps1` が
+- `codex-wrapper.sh` の応答の重複と、`test-wrapper` のモデル名固定による失敗 (issue #51)
+- Windows での `test-wrapper` の失敗 (`.sh` 3 件、`.ps1` 2 件) の原因の確認。サブエージェントの
+  報告では、実物の `codex` を呼ぶケースが Git Bash から起動できないこと、`codex-wrapper.ps1` が
   コンテキストなしのとき stdin に 3 バイトを送っていることが原因とされるが、確かめていない
 - `.git` 配下の変化の検出の強化 (別 issue で扱う)
 - 継続委任 (保留)
