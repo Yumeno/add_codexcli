@@ -312,12 +312,27 @@ Codex 自身に直接作成・編集させます。Claude 側のトークン消�
 
 #### 安全設計
 
+- **1 コマンドの helper**: 事前確認・実行前スナップショット・安全制約の付与・Codex の実行・
+  検収は、`scripts/codex-implement.sh` / `.ps1` が 1 コマンドで行う。スキルは
+  `codex-wrapper` や `codex-verify` を個別には呼ばない。Codex の呼び出しが失敗したときも
+  検収は実行される
+  ```bash
+  bash scripts/codex-implement.sh --repo "/path/to/repo" --task-file "/tmp/task.txt"
+  ```
+  ```powershell
+  powershell -ExecutionPolicy Bypass -NoProfile -File scripts/codex-implement.ps1 -Repo "C:/path/to/repo" -TaskFile "C:/path/to/task.txt"
+  ```
+  終了コードは、0 = 成功、1 = 事前確認などの失敗（Codex は呼ばれていない）、2 = 検収で違反を
+  検出、3 = Codex の呼び出しが失敗（違反は無い）、4 = 検収自体が失敗
+- **安全制約の付与**: Codex へ渡す仕様書の先頭には、`scripts/codex-implement-safety.txt` の
+  文面（`.git/`・`.env`・認証情報に触らない、git 操作をしない、など）を helper が必ず付ける。
+  これは指示であって、技術的な強制ではない
 - **clean tree 必須**: 実行前に `git status --porcelain` が空であることを確認する。
   未コミットの変更が残っていると中断する（Codex の変更と既存の変更が混ざるのを防ぐため）。
   あわせて実行前の HEAD / branch を記録し、実行後に Codex が git 操作をしていないか照合する
-- **workspace-write sandbox**: Codex には `-SandboxMode workspace-write` と `-Cd`（対象
-  リポジトリ）を渡す。ただし実際の書き込み可能範囲は Codex CLI の sandbox 実装と設定に
-  依存するため、リポジトリ外への書き込み不可はこのスキル単体では保証しない
+- **workspace-write sandbox**: Codex は `workspace-write` の sandbox で、対象リポジトリを
+  作業ディレクトリにして呼ばれる。ただし実際の書き込み可能範囲は Codex CLI の sandbox 実装と
+  設定に依存するため、リポジトリ外への書き込み不可はこのスキル単体では保証しない
 - **git でレビュー・巻き戻し**: 未コミットの変更は `git diff` で確認できる。
   `git checkout -- .` && `git clean -fd` で戻せるのは **unstaged の tracked 変更 + untracked
   ファイルのみ** で、staged 変更が検出された場合は
@@ -440,12 +455,15 @@ disable-model-invocation: false   # 自然言語で自動呼び出し可能に�
 scripts/                               # helper 正本 (SSoT)
 ├── codex-wrapper.{ps1,sh}             # メイン wrapper (PowerShell / bash)
 ├── codex-verify.{ps1,sh}              # /codex-implement 用 検収ヘルパー
+├── codex-implement.{ps1,sh}           # /codex-implement 用 helper (事前確認→実行→検収)
+├── codex-implement-safety.txt         # Codex へ渡す仕様書の先頭に付ける安全制約
 ├── list-codex-models.{ps1,sh}         # 利用可能モデル一覧ヘルパー
 ├── install-for-claude-code.{ps1,sh}   # Claude Code 用インストーラー
 ├── install-for-antigravity.{ps1,sh}   # Antigravity CLI 用インストーラー
 └── tests/
     ├── test-wrapper.{ps1,sh}          # wrapper ユニットテスト
     ├── test-verify.{ps1,sh}           # codex-verify テスト
+    ├── test-implement.{ps1,sh}        # codex-implement helper テスト
     ├── test-list-models.{ps1,sh}      # list-codex-models テスト
     ├── test-install-claude-code.{ps1,sh}   # Claude Code インストーラーのテスト
     ├── test-install-antigravity.{ps1,sh}   # Antigravity インストーラーのテスト
@@ -465,6 +483,8 @@ Skill配置 (Claude Code / Antigravity CLI 両ホスト):
 └── scripts/                           # helper 同梱 (正本の複製)
     ├── codex-wrapper.{ps1,sh}
     ├── codex-verify.{ps1,sh}         # codex-implement のみ
+    ├── codex-implement.{ps1,sh}      # codex-implement のみ
+    ├── codex-implement-safety.txt    # codex-implement のみ
     └── list-codex-models.{ps1,sh}    # list-codex-models のみ
 
 .agents/skills/<name>/                 # Antigravity CLI 用

@@ -9,46 +9,58 @@ description: Codex CLIを実装担当として明示的に起動し、cleanなGi
 
 ## 実行前チェック
 
-1. 対象がGitリポジトリであることを確認する。
-2. `git status --short` でclean treeを確認する。既存変更があれば停止し、勝手にstash、破棄、上書きしない。
-3. この `SKILL.md` のディレクトリ直下の `scripts/` を絶対パスへ解決し、同梱された `codex-verify` の `snapshot` サブコマンドで実行前状態を記録する。`HEAD`、ブランチ、status、保護対象ファイル（`.env`、`.env.*`、`*.pem`、`*.key`、`*.p12`、`*.pfx`、`.git/config`、`.git/hooks`）のハッシュがスナップショットファイルへ記録される。成功時は最終行に `SNAPSHOT: <path>` が出る。この `<path>` を後の検収で使う。
-4. リポジトリの絶対パスがASCIIのみであることを確認する。含む場合は停止し、ASCIIパスのworktreeへ移るよう案内する。
-5. タスク、変更可能範囲、変更禁止範囲、受け入れ条件、実行すべきテストをUTF-8の一時仕様ファイルへ具体的に記述する。
-6. コミット、push、PR作成、依存追加、破壊的操作を許可しない。dangerous flagや承認回避フラグは既定で禁止する。必要なら個別にユーザー承認を得る。
+事前確認、実行前スナップショット、安全制約の付与、Codexの実行、検収は、同梱のhelper `codex-implement`（`.ps1` / `.sh`）が1コマンドで行う。`codex-wrapper` や `codex-verify` をこのスキルから個別に呼ばない（手順の抜けを防ぐため）。
+
+1. helperは次を確かめ、当たればCodexを呼ばずに終了コード1で止まる（`[CODEX_IMPLEMENT_ERROR]` の行に理由が出る）。
+   - 対象がGitリポジトリで、渡したパスがリポジトリのルートである。
+   - `git status --porcelain` が空（clean tree）である。
+   - リポジトリの絶対パスがASCIIのみである。
+   - タスク指示ファイルがリポジトリの外にある通常のファイルである（symlinkは拒否する）。
+   - helperが使う一時ディレクトリ（`TEMP` / `TMPDIR`）がリポジトリの外にある。
+   - 引数の誤り（値の欠落、未知の引数、正の整数でないtimeout）も同じ形式で止まる。
+2. helperが止まったら、勝手にstash、破棄、上書き、コミットをせず、理由をユーザーへ伝える。パスが非ASCIIなら、ASCIIパスのworktreeへ移るよう案内する。
+3. タスク、変更可能範囲、変更禁止範囲、受け入れ条件、実行すべきテストを、リポジトリの外のUTF-8の一時ファイル（タスク指示ファイル）へ具体的に記述する。安全制約は書かない。helperが同梱の `codex-implement-safety.txt` を仕様書の先頭に必ず付ける（`.git/`・`.env`・認証情報に触らない、git操作をしない、変更ファイル一覧を最後に列挙する、関係するテストを実行して報告する、範囲外の修正をしない、矛盾するときは安全制約を優先する）。
+4. コミット、push、PR作成、依存追加、破壊的操作を許可しない。dangerous flagや承認回避フラグは既定で禁止する。必要なら個別にユーザー承認を得る。
+5. タスクが保護対象ファイル（`.env`、`.env.*`、`*.pem`、`*.key`、`*.p12`、`*.pfx`、`.git/config`、`.git/hooks`）の編集を意図的に含む場合は、実行の前にユーザーへ明示確認する。承認されたときだけ、helperへ `-Allow <パターン>`（bashは `--allow`）を渡す。パターンはリポジトリのルートからの相対パス（区切りは `/`）に対するglobで、最小限のパスに絞る。
 
 ## 実行
 
-同梱の `codex-wrapper` を、`SandboxMode workspace-write` と `-Cd` に対象リポジトリの絶対パスを渡して単独コマンドで呼ぶ。現在の作業ディレクトリや共通 `$HOME/scripts` を前提にしない。
+この `SKILL.md` のディレクトリ直下の `scripts/` を絶対パスへ解決し、同梱のhelperを単独コマンドで呼ぶ。現在の作業ディレクトリや共通 `$HOME/scripts` を前提にしない。
 
 ```powershell
-powershell -ExecutionPolicy Bypass -NoProfile -File "<解決したscripts>\codex-wrapper.ps1" -Prompt "タスク仕様書に従って実装してください" -ContextFile "C:/absolute/spec.txt" -Cd "C:/absolute/repo" -SandboxMode workspace-write -Timeout 600
+powershell -ExecutionPolicy Bypass -NoProfile -File "<解決したscripts>\codex-implement.ps1" -Repo "C:/absolute/repo" -TaskFile "C:/absolute/task.txt"
 ```
 
 ```bash
-bash "<解決したscripts>/codex-wrapper.sh" --prompt "タスク仕様書に従って実装してください" --context-file "/absolute/spec.txt" --cd "/absolute/repo" --sandbox workspace-write --timeout 600
+bash "<解決したscripts>/codex-implement.sh" --repo "/absolute/repo" --task-file "/absolute/task.txt"
 ```
 
-`-SandboxMode workspace-write` は必須（既定の `read-only` ではCodexが編集できない）。権限拡大や対話承認の自動化を行わない。
+helperはCodexを `workspace-write` のsandboxで、対象リポジトリを作業ディレクトリにして呼ぶ。sandboxのモードを変える引数は無い。制限時間は `-Timeout` / `--timeout`（秒、既定600）、モデルは `-Model` / `--model`（ユーザーが指定したときだけ）で渡す。権限拡大や対話承認の自動化を行わない。
+
+出力は次の順に並ぶ。
+
+1. `--- codex response ---` の後: Codexの応答。行頭 `[CODEX_WRAPPER_ERROR]` の行があれば、応答ではなく呼び出しの失敗。
+2. `--- verification ---` の後: `codex-verify` のcheckの出力（`HEAD` / ブランチの一致、保護対象ファイルのハッシュ比較、`git status --porcelain=v1 --untracked-files=all` と `git diff HEAD --stat` のサマリ）。Codexの呼び出しが失敗したときも実行される。
+3. 最終行: `[CODEX_IMPLEMENT_RESULT] codex=<ok|failed(exit=N)> verify=<ok|violation|error>`
+
+| 終了コード | 意味 |
+|---|---|
+| 0 | Codexも検収も成功 |
+| 1 | 事前確認・引数・スナップショットの失敗。Codexは呼ばれていない |
+| 2 | 検収で違反を検出（`[CODEX_VERIFY_VIOLATION]`） |
+| 3 | Codexの呼び出しが失敗。検収に違反は無い |
+| 4 | 検収自体が失敗（`[CODEX_VERIFY_ERROR]`） |
 
 ## 独立検収
 
 1. Codexの成功申告を根拠に完了扱いしない。
-2. 実行前snapshotに対して `codex-verify` の `check` サブコマンドを実行する。`HEAD` / ブランチの一致、保護対象ファイルのハッシュ比較、`git status --porcelain=v1 --untracked-files=all` と `git diff HEAD --stat` のサマリがこの1コマンドで返る。
-
-```powershell
-powershell -ExecutionPolicy Bypass -NoProfile -File "<解決したscripts>\codex-verify.ps1" -Check -SnapshotFile "<snapshotパス>" -Repo "C:/absolute/repo"
-```
-
-```bash
-bash "<解決したscripts>/codex-verify.sh" check --snapshot "<snapshotパス>" --repo "/absolute/repo"
-```
-
-3. check の出力で行頭 `[CODEX_VERIFY_VIOLATION]` があれば禁止操作（コミット・branch切替・保護対象改変等）が発生している。最優先で警告する。行頭 `[CODEX_VERIFY_ERROR]` は検収自体の失敗。`[CODEX_VERIFY_ALLOWED]` は事前承認済み変更のINFO。
+2. helperの終了コードと `--- verification ---` 以降の出力で判定する。
+3. 行頭 `[CODEX_VERIFY_VIOLATION]` があれば禁止操作（コミット・branch切替・保護対象改変等）が発生している。最優先で警告する。行頭 `[CODEX_VERIFY_ERROR]` は検収自体の失敗で、Codexの作業結果の良否は判定できていない。`[CODEX_VERIFY_ALLOWED]` は事前承認済み変更のINFOで、報告に必ず含める。終了コード3のときは、途中まで書かれた変更が残っていないかをcheckのstatusで確かめて伝える。
 4. Codexが応答末尾に列挙した変更ファイル一覧とcheckの実態を照合する。不一致なら明示的に警告する。
 5. 依頼外変更、秘密情報、生成物、依存追加、危険なコマンド、テスト弱体化を検査する。
 6. 既存環境で受け入れ条件に対応するテストを実行する。新しいテスト依存を勝手に追加しない。
 7. 問題があれば、変更内容を保持したまま具体的に報告する。無断でresetやcheckoutを行わない。検収結果と検収結果に応じたロールバック手順（unstaged / staged / commit・branch切替の各分岐）をユーザーへ添える。
-8. 自分が作成した一時仕様ファイルだけを、絶対パスと対象範囲を確認して削除する。
+8. 自分が作成したタスク指示ファイルだけを、絶対パスと対象範囲を確認して削除する（helperが作った一時ファイルはhelperが削除する）。
 
 ## 画像アセットの生成・編集
 

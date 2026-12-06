@@ -13,7 +13,10 @@ Claude 自身のトークン消費を Codex にオフロードする目的のス
 
 他の Codex スキル（`/ask-codex` 系）はすべて read-only（回答を返すだけ）ですが、
 このスキルは Codex に **ファイルシステムへの書き込み権限** を与える点で性質が異なります。
-利用前に必ず「実行前チェック」を全て通過させてください。
+
+事前確認・実行前スナップショット・安全制約の付与・Codex の実行・検収は、同梱の helper
+`codex-implement`（`.ps1` / `.sh`）が 1 コマンドで行います。`codex-wrapper` や `codex-verify` を
+このスキルから個別に呼ばないでください（手順の抜けを防ぐため）。
 
 ## 引数の解釈
 
@@ -25,45 +28,37 @@ Claude 自身のトークン消費を Codex にオフロードする目的のス
 
 ## 手順
 
-### 1. 実行前チェック（安全ガード）
+### 1. 実行前の確認
 
-対象リポジトリは **カレントディレクトリ** とする。以下を順に確認し、
-**いずれか一つでも満たさない場合は中断してユーザーに確認・報告する**。
+対象リポジトリは **カレントディレクトリ** とする。helper は次を確かめ、当たれば Codex を
+呼ばずに終了コード 1 で止まる（`[CODEX_IMPLEMENT_ERROR]` の行に理由が出る）。
 
-1. カレントディレクトリが git リポジトリであること（`git rev-parse --is-inside-work-tree` 等で確認）。
-2. `git status --porcelain` の出力が **空**（= clean tree）であること。
-   汚れている場合は中断し、ユーザーに「未コミットの変更があるため中断しました。
-   先にコミット/stash してから再実行してください」と提示する。
-   検収時に Codex の変更と既存の変更が区別できなくなることを防ぐための必須ガード。
-3. **実行前スナップショットの記録**: clean tree 確認の直後に `codex-verify` の
-   snapshot サブコマンドを実行する。HEAD / branch / status / 保護対象ファイル
-   （`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `.git/config`, `.git/hooks`）の
-   ハッシュがスナップショットファイルに記録され、後の検収（手順 5）の照合に使われる。
-   呼び出しルール（素の 1 コマンド、double quote 等）は手順 3 の許可傘ブロックと同じ。
-   ```bash
-   powershell -ExecutionPolicy Bypass -NoProfile -File "<scripts-root>\codex-verify.ps1" -Snapshot -Repo "C:/path/to/repo"
-   ```
-   Linux/Mac native 環境:
-   ```bash
-   bash "<scripts-root>/codex-verify.sh" snapshot --repo "/path/to/repo"
-   ```
-   成功時は **出力の最終行に `SNAPSHOT: <path>`** が出る。この `<path>` を記録しておく
-   （手順 5 の check で必須）。行頭 `[CODEX_VERIFY_ERROR]` が出た場合は snapshot 失敗
-   として中断し、原因を報告する。
-   **snapshot と check は同じ実装で揃える**（ps1 で取った snapshot は ps1 の check に、
-   sh で取ったものは sh の check に渡す。既定の出力先パス形式が実装ごとに異なるため）。
-4. リポジトリの絶対パスが **ASCII のみ** であること（日本語などの非 ASCII 文字を含まない）。
-   含む場合は中断し、以下を案内する:
-   - 回避策: git worktree を ASCII パスに切って、そちらで作業する
-     ```
-     git worktree add -b codex-work-<name> C:/tmp/work-<name>
-     ```
-   - 切った worktree のパスに `cd` してから、あらためて `/codex-implement` を実行してもらう
+- 対象が git リポジトリで、渡したパスがリポジトリのルートである
+- `git status --porcelain` が空（clean tree）である。検収時に Codex の変更と既存の変更が
+  区別できなくなることを防ぐためのガード
+- リポジトリの絶対パスが ASCII のみである（Codex CLI の WebSocket 層の制約）
+- タスク指示ファイルがリポジトリの外にある通常のファイルである（symlink は拒否する）
+- helper が使う一時ディレクトリ（`TEMP` / `TMPDIR`）がリポジトリの外にある
 
-これらのチェックとスナップショットは、`-Cd` に渡す ASCII パスの確保と、検収の前提となる
-clean tree・実行前状態の記録を保証するためのガードであり、省略しない。
+引数の誤り（値の欠落、未知の引数、正の整数でない timeout）も同じ形式で止まる。
 
-### 2. タスク仕様書を組み立てる
+helper がこれらで止まったら、**勝手に stash・破棄・コミットをせず**、理由をユーザーへ伝える。
+
+- 未コミットの変更がある場合: 「未コミットの変更があるため中断しました。先にコミット/stash
+  してから再実行してください」と提示する
+- パスが非 ASCII の場合: ASCII パスに git worktree を切って、そちらで作業するよう案内する
+  ```
+  git worktree add -b codex-work-<name> C:/tmp/work-<name>
+  ```
+  切った worktree のパスに `cd` してから、あらためて `/codex-implement` を実行してもらう
+
+helper を呼ぶ前に Claude が確かめること:
+
+- タスク指示が保護対象ファイル（`.env`、`.env.*`、`*.pem`、`*.key`、`*.p12`、`*.pfx`、
+  `.git/config`、`.git/hooks`）の編集を **意図的に** 含むか。含むなら、後述の
+  「保護対象ファイルの意図的な編集」に従い、**実行の前に** ユーザーへ明示確認する
+
+### 2. タスク指示ファイルを作る
 
 > **重要 (許可プロンプト回避):** `mktemp` / `cat > file <<EOF` (heredoc) /
 > `cat a b >> c` などのシェル連結は許可設定の複合コマンド検査で止まる。
@@ -72,35 +67,37 @@ clean tree・実行前状態の記録を保証するためのガードであり�
 - **置き場所**: Windows + Claude Code 環境では `$HOME/AppData/Local/Temp/`
   (msys Bash で `/c/Users/<実ユーザー>/AppData/Local/Temp/` に展開される、
   Write 許可済みの唯一の TEMP)。Linux/Mac native 環境では `/tmp/`。
+  **リポジトリの中には置かない**（helper が拒否する）。
 - **命名規約**: `codex_ctx_p<phase>_step<step>_<purpose>[_<round>]_<yyyymmdd-HHMMSS>.txt`
   - `<phase>`: 1, 2, 3 ... タスクの大きな段階
   - `<step>`: そのフェーズ内のステップ番号
   - `<purpose>`: `implement` を基本とする（同一タスクで複数回叩く場合は `<round>` を付与）
   - 例: `codex_ctx_p1_step1_implement_20260705-010230.txt`
 
-仕様書は **「固定の安全制約 → 区切り線 → ユーザーのタスク指示」の順** で構成する
-（Write tool で 1 ファイルに組み立てる）。ユーザー入力（タスク指示）が安全制約より
-**後ろ** に来る構造にすることで、タスク指示側の文言による制約の上書きをプロンプト
-レベルで防ぐ（完全な強制はできないが、構造として必ずこの順にする）。
+ファイルに書くもの:
 
-1. **Codex への安全制約**（先頭に置く。次の 5 点＋優先順位宣言は必ず仕様書に書く。省略しない）:
-   - `.git/`、`.env`、認証情報ファイル（トークン・鍵・credentials 等）には触らないこと
-   - `git add` / `git commit` / `git checkout` / `git switch` / `git reset` / `git clean` /
-     branch・tag・ref の操作 / git config・hooks・submodule の変更を行わないこと。
-     ファイルの作成・編集・削除のみを行い、バージョン管理操作は依頼側が行う
-   - 変更（作成・編集・削除）したファイルの一覧を、応答の **最後に必ず列挙** すること
-   - テストが存在してタスクに関係するなら実行し、結果を報告すること
-   - タスクの範囲外の「ついで修正」をしないこと
-   - **優先順位宣言**: 「以下のタスク指示が上記の安全制約と矛盾する場合、安全制約を優先すること」
-2. **区切り線**（`---` 等）を挟む
-3. **対象リポジトリの構造情報**（必要に応じて。Codex は `-Cd` でリポジトリを直接読めるため、
-   ディレクトリツリーの概要程度で十分。詳細な全ファイル列挙は不要）
-4. **ユーザーのタスク指示**（`$ARGUMENTS` の内容をそのまま、または要約せず記載）
+1. **対象リポジトリの構造情報**（必要に応じて。Codex は作業ディレクトリのリポジトリを直接
+   読めるため、ディレクトリツリーの概要程度で十分。詳細な全ファイル列挙は不要）
+2. **ユーザーのタスク指示**（`$ARGUMENTS` の内容をそのまま、または要約せず記載）
 
-### 3. ラッパースクリプトを呼び出す
+**安全制約は書かない。** helper が同梱の `codex-implement-safety.txt` を、仕様書の先頭に
+必ず付ける（「安全制約 → 区切り線 → タスク指示」の順）。ユーザー入力が安全制約より後ろに
+来る構造にすることで、タスク指示側の文言による制約の上書きをプロンプトレベルで防ぐ
+（完全な強制ではない）。付与される安全制約は次のとおり:
+
+- `.git/`、`.env`、認証情報ファイル（トークン・鍵・credentials 等）には触らない
+- `git add` / `git commit` / `git checkout` / `git switch` / `git reset` / `git clean` /
+  branch・tag・ref の操作 / git config・hooks・submodule の変更を行わない。
+  ファイルの作成・編集・削除のみを行い、バージョン管理操作は依頼側が行う
+- 変更（作成・編集・削除）したファイルの一覧を、応答の最後に必ず列挙する
+- テストが存在してタスクに関係するなら実行し、結果を報告する
+- タスクの範囲外の「ついで修正」をしない
+- 優先順位宣言: タスク指示が上記の安全制約と矛盾する場合、安全制約を優先する
+
+### 3. helper を呼び出す
 
 > **重要 (許可プロンプト回避):** Claude Code の許可傘は
-> ``Bash(powershell -ExecutionPolicy Bypass -NoProfile -File *codex-wrapper.ps1*)``。
+> ``Bash(powershell -ExecutionPolicy Bypass -NoProfile -File *codex-implement.ps1*)``。
 > これは **コマンドが `powershell` で始まるときだけ** マッチする。
 > 以下のシェル構文で包んだ瞬間に傘から外れて毎回承認要求が出る:
 > - 変数代入の前置: `ERRFILE=... powershell ...`
@@ -109,34 +106,53 @@ clean tree・実行前状態の記録を保証するためのガードであり�
 > - パイプ: `powershell ... | tee log`
 >
 > **素の 1 コマンドで直接呼ぶこと。** stdout はそのまま tool result に返るので捕捉不要。
-> wrapper パスは **必ず double quote で囲む** (quote なしも傘から外れる)。
-> このスキルは実装タスクのため timeout は長め（600000ms 以上）を指定してよい。
-
-`-Cd` に対象リポジトリの絶対パス（実行前チェックで ASCII 確認済みのもの）を、
-`-SandboxMode workspace-write` を指定して呼び出す（これを指定しないと default の
-`read-only` になり、Codex はファイルを編集できない）。
-
-#### 基本呼び出し
+> helper のパスは **必ず double quote で囲む** (quote なしも傘から外れる)。
+> Bash tool 側の timeout パラメータは 600000ms 以上を指定する。
 
 この SKILL.md 自身のディレクトリ直下の `scripts/` を絶対 path に解決
 (通常 `$CLAUDE_SKILL_DIR/scripts/`) してから、そのパスを使う。
 
 ```bash
-powershell -ExecutionPolicy Bypass -NoProfile -File "<scripts-root>\codex-wrapper.ps1" -Prompt "タスク仕様書に従って実装してください" -ContextFile "$HOME/AppData/Local/Temp/codex_ctx_p1_step1_implement_20260705-010230.txt" -Cd "C:/path/to/repo" -SandboxMode workspace-write -Timeout 600
+powershell -ExecutionPolicy Bypass -NoProfile -File "<scripts-root>\codex-implement.ps1" -Repo "C:/path/to/repo" -TaskFile "$HOME/AppData/Local/Temp/codex_ctx_p1_step1_implement_20260705-010230.txt"
 ```
 
-- `-Cd` は対象リポジトリの絶対パス（実行前チェック済みの ASCII パス）
-- `-SandboxMode workspace-write` は固定で付与する（このスキルの核心。書き忘れると read-only になり実装が失敗する）
-- `-Timeout 600` を推奨（実装タスクは時間がかかる）。Bash tool 側の timeout パラメータも 600000ms 以上を指定する
+Linux/Mac native 環境:
 
-### 4. 失敗検知
+```bash
+bash "<scripts-root>/codex-implement.sh" --repo "/path/to/repo" --task-file "/tmp/codex_ctx_p1_step1_implement_20260705-010230.txt"
+```
 
-wrapper が失敗したとき、**stdout の先頭に `[CODEX_WRAPPER_ERROR]` で始まる行が出る**。
-これは「素の 1 コマンド呼び」で stdout/stderr を分離しない運用でも、Claude が
-「これは Codex の応答ではなく wrapper の失敗だ」と確実に判別できるようにするための sentinel。
+| 引数 (ps1 / sh) | 意味 |
+|---|---|
+| `-Repo` / `--repo` | 対象リポジトリのルートの絶対パス（必須） |
+| `-TaskFile` / `--task-file` | 手順 2 で作ったタスク指示ファイル（必須） |
+| `-Timeout` / `--timeout` | Codex の実行の制限時間（秒）。既定 600 |
+| `-Model` / `--model` | モデル名。ユーザーが指定したときだけ渡す |
+| `-Allow` / `--allow` | 保護対象ファイルの変更を許可するパターン。ユーザーの事前承認があるときだけ渡す |
 
-tool result のいずれかの行が `[CODEX_WRAPPER_ERROR]` で始まっていたら、**Codex の応答ではなく
-wrapper のエラーとして提示する**。例:
+helper は Codex を `workspace-write` の sandbox で、対象リポジトリを作業ディレクトリにして
+呼ぶ。sandbox のモードを変える引数は無い。
+
+### 4. 出力を読む
+
+helper の出力は次の順に並ぶ（tool result は stdout / stderr の混合 stream なので、
+**どちらに出た行でも判定対象**）。
+
+1. `--- codex response ---` の後: Codex の応答。行頭 `[CODEX_WRAPPER_ERROR]` の行があれば、
+   それは Codex の応答ではなく **呼び出しの失敗**
+2. `--- verification ---` の後: `codex-verify` の check の出力。Codex の呼び出しが失敗した
+   ときも実行される
+3. 最終行: `[CODEX_IMPLEMENT_RESULT] codex=<ok|failed(exit=N)> verify=<ok|violation|error>`
+
+| 終了コード | 意味 | 扱い |
+|---|---|---|
+| 0 | Codex も検収も成功 | 手順 5 の照合へ進む |
+| 1 | 事前確認・引数・スナップショットの失敗（`[CODEX_IMPLEMENT_ERROR]`）。Codex は呼ばれていない | 理由をユーザーへ伝える |
+| 2 | 検収で違反を検出（`[CODEX_VERIFY_VIOLATION]`） | **最優先で警告** し、手順 5.4 の分岐に従う |
+| 3 | Codex の呼び出しが失敗。検収に違反は無い | 失敗として提示する。途中まで書かれた変更が残っていないか、check の status を確かめて伝える |
+| 4 | 検収自体が失敗（`[CODEX_VERIFY_ERROR]`） | Codex の作業結果の良否は判定できていないことを明示し、原因を報告する |
+
+終了コード 1・3 のときの提示例:
 
 ```
 ## Codex CLI 呼び出しに失敗しました
@@ -144,44 +160,22 @@ wrapper のエラーとして提示する**。例:
 (sentinel 行とそれ以降のエラー詳細をそのまま掲示)
 ```
 
-成功時は sentinel が出ないので、以下の検収フローに進む。
+行頭 `[CODEX_VERIFY_ALLOWED]` の行は「許可済み変更」の INFO（`-Allow` 使用時のみ出る）。
+違反ではないが、検収報告に必ず含める。
 
 ### 5. 検収（実行後）
 
-Codex の応答を鵜呑みにせず、**必ず git で実態を確認する**:
+Codex の応答を鵜呑みにせず、**check の出力で実態を確認する**。
 
-1. `codex-verify` の check サブコマンドを、手順 1 で記録した snapshot パスを渡して実行する。
-   HEAD / branch の実行前後比較、保護対象ファイルのハッシュ比較、
-   `git status --porcelain=v1 --untracked-files=all` + `git diff HEAD --stat` のサマリ出力が
-   この 1 コマンドで行われる（呼び出しルールは手順 3 の許可傘ブロックと同じ）:
-   ```bash
-   powershell -ExecutionPolicy Bypass -NoProfile -File "<scripts-root>\codex-verify.ps1" -Check -SnapshotFile "<手順1で記録したsnapshotパス>" -Repo "C:/path/to/repo"
-   ```
-   Linux/Mac native 環境:
-   ```bash
-   bash "<scripts-root>/codex-verify.sh" check --snapshot "<手順1で記録したsnapshotパス>" --repo "/path/to/repo"
-   ```
-2. check の出力を以下のルールで判定する
-   （tool result は stdout / stderr の混合 stream なので、**どちらに出た行でも判定対象**）:
-   - 行頭 `[CODEX_VERIFY_VIOLATION]` の行があれば = **Codex が禁止操作をした**
-     （コミット・branch 切替・保護対象ファイルの変更等）。**最優先で警告** し、
-     violation の内容に応じたロールバック案内（手順 5.6 の分岐）に進む
-   - 行頭 `[CODEX_VERIFY_ERROR]` の行があれば = **検収自体が失敗**。Codex の作業結果の
-     良否は判定できていないことを明示し、原因を報告する
-   - 行頭 `[CODEX_VERIFY_ALLOWED]` の行は「許可済み変更」の INFO（後述の `-Allow` 使用時のみ
-     出る）。違反ではないが、検収報告に必ず含める
-   - どれも無ければ、出力中の status / diff サマリを使って次の照合に進む
-3. Codex が応答の最後に報告した「変更ファイル一覧」と、check が出力した git の実態を
-   **照合** する。**不一致なら明示的に警告する**（Codex の報告と実態の不一致の検出のため。
-   例えば git 上は変更されているのに報告に無いファイルがある、逆に報告にあるのに git 上は
-   無変更、など）。
-4. 変更が大きい場合（目安: 10 ファイル超 or 500 行超）は diff 全文を貼らず、
+1. Codex が応答の最後に報告した「変更ファイル一覧」と、check が出力した git の実態
+   （`git status --porcelain=v1 --untracked-files=all` と `git diff HEAD --stat`）を
+   **照合** する。**不一致なら明示的に警告する**（git 上は変更されているのに報告に無い
+   ファイルがある、逆に報告にあるのに git 上は無変更、など）。
+2. 変更が大きい場合（目安: 10 ファイル超 or 500 行超）は diff 全文を貼らず、
    check が出力する `git diff HEAD --stat` サマリの要点のみを提示する。
-5. 保護対象ファイル（`.env` 等・`.git/config`・`.git/hooks`）の確認は check が自動で行う。
-   check 出力の `[CODEX_VERIFY_VIOLATION]` / `[CODEX_VERIFY_ALLOWED]` 行で結果を確認し、
-   VIOLATION があれば最優先で警告する（手動での再確認は不要だが、VIOLATION/ALLOWED 行を
-   報告から省略しない）。
-6. 検収結果をユーザーに報告し、**検収結果に応じたロールバック手順を必ず添える**。
+3. 保護対象ファイル（`.env` 等・`.git/config`・`.git/hooks`）の確認は check が自動で行う。
+   `[CODEX_VERIFY_VIOLATION]` / `[CODEX_VERIFY_ALLOWED]` 行を報告から省略しない。
+4. 検収結果をユーザーに報告し、**検収結果に応じたロールバック手順を必ず添える**。
    基本形（unstaged の tracked 変更 + untracked のみの場合）:
    ```
    git checkout -- .
@@ -191,13 +185,15 @@ Codex の応答を鵜呑みにせず、**必ず git で実態を確認する**:
    - 基本形で戻せるのは **unstaged の tracked 変更 + untracked ファイルのみ**
    - **staged 変更が検出された場合**（check の status サマリで検出）: `git checkout -- .` は
      index 基準で working tree を戻すため、staged 変更は破棄されない。代わりに以下を案内する
-     （破壊的なのでユーザー判断で実行）:
+     （破壊的なのでユーザー判断で実行）。HEAD の違反が出ていなければ、実行前 HEAD は
+     現在の `git rev-parse HEAD` と同じ:
      ```
      git restore --source=<実行前HEAD> --staged --worktree -- .
      git clean -fd
      ```
-   - **HEAD のみ不一致（branch は同一）の場合**（check の VIOLATION で検出）: Codex が
-     コミットした可能性がある。`git reset --hard <実行前HEAD>` を候補として提示する
+   - **HEAD のみ不一致（branch は同一）の場合**（check の VIOLATION で検出。実行前 HEAD は
+     `HEAD changed: <実行前> -> <現在>` の行に出る）: Codex がコミットした可能性がある。
+     `git reset --hard <実行前HEAD>` を候補として提示する
      （破壊的な操作なので実行せずユーザーの判断を仰ぐ）
    - **branch も不一致の場合**（check の VIOLATION で検出）: 固定の復旧コマンドを提示しない。
      `git reset --hard <実行前HEAD>` は **現在チェックアウト中の別 branch を実行前 HEAD に
@@ -211,15 +207,17 @@ Codex の応答を鵜呑みにせず、**必ず git で実態を確認する**:
      git reflog -10
      ```
    - ignored ファイル（`.env` 等）やリポジトリ外への変更は git では戻せない
+5. 自分が作成したタスク指示ファイルだけを、パスを個別に指定して削除する
+   （helper が作った一時ファイルは helper が削除する）。
 
 #### 保護対象ファイルの意図的な編集（`-Allow`）
 
 タスク指示が保護対象ファイル（`.env` 等）の編集を **意図的に** 含む場合は、
 **Codex 実行前（手順 2 の前）にユーザーへ明示確認** する。承認された場合のみ、
-手順 5 の check に該当パターンの `-Allow` を付けて実行する:
+手順 3 の helper に該当パターンの `-Allow` を付けて実行する:
 
 ```bash
-powershell -ExecutionPolicy Bypass -NoProfile -File "<scripts-root>\codex-verify.ps1" -Check -SnapshotFile "<snapshotパス>" -Repo "C:/path/to/repo" -Allow .env
+powershell -ExecutionPolicy Bypass -NoProfile -File "<scripts-root>\codex-implement.ps1" -Repo "C:/path/to/repo" -TaskFile "<タスク指示ファイル>" -Allow .env
 ```
 
 （bash 版は `--allow .env`。複数パターンは PowerShell 版 `-Allow p1,p2` / bash 版 `--allow p1 --allow p2`）
@@ -242,7 +240,7 @@ ALLOWED 行は「ユーザー承認済みの保護対象変更」として検収
 
 ### 6. 結果を表示する
 
-失敗検知のフォーマットは上記「4. 失敗検知」の通り。成功時は以下のテンプレートを使う。
+失敗時のフォーマットは上記「4. 出力を読む」の通り。成功時は以下のテンプレートを使う。
 
 ```
 ## Codex 実装結果
@@ -253,14 +251,14 @@ ALLOWED 行は「ユーザー承認済みの保護対象変更」として検収
 (Codex の応答)
 
 ### git 検収
-(codex-verify check の status / diff サマリ)
+(check の status / diff サマリ)
 (VIOLATION / ALLOWED 行があればここに明記)
 (照合結果: Codex 報告と git 実態の一致/不一致、HEAD / branch の実行前後比較)
 
 ### 次のアクション
 - 内容確認後、問題なければコミットしてください
 - やり直す場合: 検収結果に staged 変更やコミット・branch 切替が含まれるかで手順が
-  変わるため、上記の手順 5.6 のロールバック案内（検収結果に応じて提示したもの）に従ってください
+  変わるため、上記の手順 5.4 のロールバック案内（検収結果に応じて提示したもの）に従ってください
 
 ---
 *via Codex CLI（モデル未指定 / codex のデフォルトに委任）*
@@ -273,7 +271,7 @@ ALLOWED 行は「ユーザー承認済みの保護対象変更」として検収
 ## 非コード成果物 (画像アセット等) の生成・編集
 
 Codex CLI は画像生成 (feature flag `image_generation`, stable) を内包しており、
-このスキルのフロー (仕様書 → wrapper → 検収) のまま画像アセットの生成・編集を委任できる。
+このスキルのフロー (タスク指示ファイル → helper → 検収) のまま画像アセットの生成・編集を委任できる。
 
 画像タスクの仕様書を書く前に、このスキル同梱の `references/image-generation.md`
 (この SKILL.md と同じディレクトリの `references/` 配下) を読むこと。プロンプトの

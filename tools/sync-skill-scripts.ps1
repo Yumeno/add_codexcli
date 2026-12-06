@@ -41,7 +41,8 @@ function Get-SkillHelpers {
         "ask-codex-with-context" { return @("codex-wrapper.sh", "codex-wrapper.ps1") }
         "set-codex-model" { return @("codex-wrapper.sh", "codex-wrapper.ps1") }
         "codex-implement" {
-            return @("codex-wrapper.sh", "codex-wrapper.ps1", "codex-verify.sh", "codex-verify.ps1")
+            return @("codex-wrapper.sh", "codex-wrapper.ps1", "codex-verify.sh", "codex-verify.ps1",
+                "codex-implement.sh", "codex-implement.ps1", "codex-implement-safety.txt")
         }
         "list-codex-models" {
             return @("codex-wrapper.sh", "codex-wrapper.ps1", "list-codex-models.sh", "list-codex-models.ps1")
