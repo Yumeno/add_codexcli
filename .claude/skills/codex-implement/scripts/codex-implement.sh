@@ -2,10 +2,12 @@
 # codex-implement.sh - One-command wrapper for the /codex-implement workflow.
 # Usage: bash codex-implement.sh --repo <abs path> --task-file <path>
 #            [--model NAME] [--timeout SEC] [--allow PATTERN]...
+#            [--session <path> [--adopt-changes]]
+#        bash codex-implement.sh --repo <abs path> --session <path> --close-session
 #
 # Flow: preflight checks -> codex-verify snapshot -> build spec (safety text +
 # task) -> git execution guard (record) -> codex-wrapper (workspace-write) ->
-# git execution guard (compare) -> codex-verify check -> cleanup.
+# git execution guard (compare) -> codex-verify check -> session update -> cleanup.
 #
 # Git execution guard: files that control how git runs (.git/config,
 # config.worktree, commondir, the .git file of a worktree, hooks/*, and every file
@@ -13,33 +15,90 @@
 # and compared right after it exits, by reading the files directly (git is never
 # called). If anything changed, no git command is run at all.
 #
+# Sessions (continued delegation): without --session the working tree must be
+# clean and the snapshot is temporary (the behaviour described above). With
+# --session <path> (a file outside the repository; the snapshot is kept next to it
+# as <path>.snapshot and a lock as <path>.lock while a run is active):
+#   - the first run (the session file does not exist) needs a clean tree, takes
+#     the snapshot and creates the session file (round 1);
+#   - a later run (the session file exists) may start on a dirty tree as long as
+#     every dirty path was touched by an earlier round of the same session
+#     ("owned" paths). Other dirty paths stop the run (exit 1) unless
+#     --adopt-changes adds them to the owned set. No new snapshot is taken:
+#     verification always compares with the snapshot of round 1;
+#   - after the run, owned = previous owned + the paths that are dirty now, and
+#     the round number is advanced;
+#   - --close-session removes the session file and the snapshot (Codex is not run). The snapshot is deleted only
+#     when it is a regular file whose sha256 equals the value recorded in the session file (snapshot_sha256,
+#     written in round 1; a continuation checks it too). A missing snapshot is noted and the session is closed;
+#     any other snapshot stops the close with an error and nothing is deleted (inspect and remove by hand).
+# Codex does not remember earlier rounds: every round is a new Codex run that
+# only sees the working tree and the task file of that round. A session must be
+# continued with the same script flavour (.sh or .ps1) that started it.
+# If the guard stops a run (exit 6) the session is not updated (no git command may
+# run); inspect the working tree and close the session by hand.
+#
 # Exit codes:
 #   0  everything succeeded
 #   1  usage / preflight / snapshot failure (Codex was not called)
 #   2  verification found a violation
 #   3  codex-wrapper failed (verification itself found no violation)
 #   4  verification itself failed
+#   5  the session file could not be updated after the run
 #   6  a file that controls git execution changed during the run: no git command
-#      was run (no verification, the working tree was left as is)
+#      was run (no verification, no session update, the working tree was left as is)
 #   7  the guard could not record the files before the run (Codex was not called)
+# When several apply, the most severe is returned: 6 > 2 > 4 > 5 > 3 > 0.
 #
 # The last stdout line (when Codex was called) is:
 #   [CODEX_IMPLEMENT_RESULT] codex=<ok|failed(exit=N)> verify=<ok|violation|error|skipped>
-# (exit 7 prints [CODEX_GIT_GUARD_FAILED] and no result line.)
+# (exit 7 prints [CODEX_GIT_GUARD_FAILED] and no result line.) Nothing after the Codex call may die: a failure there
+# is reported through the exit codes above, and a stop that was not foreseen still prints the result line
+# (verify=error) and exits 4.
+# With --session, "[CODEX_SESSION] ..." lines are printed before it:
+#   [CODEX_SESSION] adopted=N paths=...        --adopt-changes took over N paths
+#   [CODEX_SESSION] round=N owned=M path=...   the session was updated
+#   [CODEX_SESSION] update_failed path=...     the update failed or was refused: the session must not be
+#                                              continued (the exit code is 5, or 2 / 4 when those apply)
+#   [CODEX_SESSION] closed path=...            --close-session (no result line)
 
 set -euo pipefail
 
 ERROR_SENTINEL="[CODEX_IMPLEMENT_ERROR]"
 RESULT_SENTINEL="[CODEX_IMPLEMENT_RESULT]"
+SESSION_SENTINEL="[CODEX_SESSION]"
 
 SPEC_FILE=""
 SNAPSHOT_PATH=""
+DIRTY_TMP=""
+SESSION=""
+SESSION_PATH=""
+SNAP_SIDECAR=""
+LOCK_PATH=""
+LOCK_HELD=0
+LOCK_TOKEN=""
+FP_SNAP_BEFORE=""
+FP_SESS_BEFORE=""
+# What a NEW session created before Codex started; removed again if the run stops before Codex starts
+# (ROLLBACK_ARMED is cleared right before the wrapper is called).
+ROLLBACK_ARMED=0
+SNAP_CREATED=0
+SESSION_CREATED=0
+LOCK_CONTENT=""
+# CODEX_CALLED / RESULT_PRINTED: once Codex was called the result line must be the last stdout line on every exit
+# path (on_exit prints it when a path that was not foreseen leaves without it).
+CODEX_CALLED=0
+RESULT_PRINTED=0
+CODEX_EXIT=""
+SNAP_SHA=""
+DIRTY_ERR=""
+TMP_ERR=""
 
-# Always attempts to remove both files; a failure only produces a warning so it
-# can never change the result line or the exit code.
+# Always attempts to remove the temporary files and to release the session lock; a failure only produces a
+# warning so it can never change the result line or the exit code. It runs no git command.
 cleanup() {
     local p
-    for p in "$SPEC_FILE" "$SNAPSHOT_PATH"; do
+    for p in "$SPEC_FILE" "$SNAPSHOT_PATH" "$DIRTY_TMP"; do
         [[ -n "$p" ]] || continue
         if ! rm -f -- "$p" 2>/dev/null; then
             printf 'Warning: failed to remove temporary file: %s\n' "$p" >&2
@@ -47,9 +106,47 @@ cleanup() {
     done
     SPEC_FILE=""
     SNAPSHOT_PATH=""
+    DIRTY_TMP=""
+    if [[ "$ROLLBACK_ARMED" -eq 1 ]]; then
+        ROLLBACK_ARMED=0
+        if [[ "$SESSION_CREATED" -eq 1 ]]; then rm -f -- "$SESSION_PATH" 2>/dev/null || printf 'Warning: failed to remove session file: %s\n' "$SESSION_PATH" >&2; fi
+        if [[ "$SNAP_CREATED" -eq 1 ]]; then rm -f -- "$SNAP_SIDECAR" 2>/dev/null || printf 'Warning: failed to remove session snapshot: %s\n' "$SNAP_SIDECAR" >&2; fi
+        SESSION_CREATED=0
+        SNAP_CREATED=0
+    fi
+    if [[ "$LOCK_HELD" -eq 1 ]]; then
+        LOCK_HELD=0
+        # only a lock whose whole content is exactly what this run wrote is removed; anything else is somebody else's
+        local cur=""
+        if [[ -f "$LOCK_PATH" && ! -L "$LOCK_PATH" ]]; then cur="$(cat -- "$LOCK_PATH" 2>/dev/null; printf x)"; fi
+        if [[ -n "$LOCK_CONTENT" && "$cur" == "${LOCK_CONTENT}"$'\n'"x" ]]; then
+            rm -f -- "$LOCK_PATH" 2>/dev/null || printf 'Warning: failed to remove session lock: %s\n' "$LOCK_PATH" >&2
+        else
+            printf 'Warning: the session lock was changed during the run and is left in place: %s\n' "$LOCK_PATH" >&2
+        fi
+    fi
     return 0
 }
-trap cleanup EXIT
+# EXIT trap: cleanup, then (only when Codex was called and no result line was printed) the result line, so that no
+# path after the Codex call can end without it. verify=error and exit 4 for such an unforeseen stop (a signal keeps
+# its own exit code).
+on_exit() {
+    local rc=$? label
+    cleanup
+    if [[ "$CODEX_CALLED" -eq 1 && "$RESULT_PRINTED" -eq 0 ]]; then
+        RESULT_PRINTED=1
+        if [[ -z "$CODEX_EXIT" ]]; then label="failed(exit=unknown)"
+        elif [[ "$CODEX_EXIT" -eq 0 ]]; then label="ok"
+        else label="failed(exit=$CODEX_EXIT)"; fi
+        printf '%s codex=%s verify=error\n' "$RESULT_SENTINEL" "$label" || true
+        if [[ $rc -ne 129 && $rc -ne 130 && $rc -ne 143 ]]; then exit 4; fi
+    fi
+    return 0
+}
+trap on_exit EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # die <message>: sentinel on stdout, same message on stderr, exit 1.
 die() {
@@ -89,13 +186,19 @@ guard_entry() {
     [[ -f "$f" ]] || { printf 'other'; return 0; }   # FIFO, device, socket ...: only the kind, never opened
     guard_sha "$f"
 }
-guard_sha() {
-    # guard_sha FILE: prints "file <sha256>" of the content (read through links)
+sha256_hex() {
+    # sha256_hex FILE: prints the lower-case hex sha256 of the content (read through links)
     local h
     if command -v sha256sum >/dev/null 2>&1; then h="$(sha256sum -- "$1")" || return 1
     else h="$(shasum -a 256 -- "$1")" || return 1; fi
     h="${h#\\}"; h="${h%% *}"
     [[ "$h" =~ ^[0-9a-f]{64}$ ]] || return 1
+    printf '%s' "$h"
+}
+guard_sha() {
+    # guard_sha FILE: prints "file <sha256> <x|->" of the content (read through links)
+    local h
+    h="$(sha256_hex "$1")" || return 1
     # the executable bit is part of the entry: making an existing hook executable activates it without
     # changing its content (shell test only, no stat)
     if [[ -x "$1" ]]; then printf 'file %s x' "$h"; else printf 'file %s -' "$h"; fi
@@ -417,6 +520,8 @@ TASK_FILE=""
 MODEL=""
 TIMEOUT=600
 ALLOWS=()
+CLOSE_SESSION=0
+ADOPT_CHANGES=0
 
 require_value() {
     [[ "$2" -ge 1 ]] || die "$1 requires a value."
@@ -429,13 +534,25 @@ while [[ $# -gt 0 ]]; do
         --model)     require_value "$1" "$(( $# - 1 ))"; MODEL="$2"; shift 2 ;;
         --timeout)   require_value "$1" "$(( $# - 1 ))"; TIMEOUT="$2"; shift 2 ;;
         --allow)     require_value "$1" "$(( $# - 1 ))"; ALLOWS+=("$2"); shift 2 ;;
-        *) die "Unknown option: $1 (usage: --repo <abs path> --task-file <path> [--model NAME] [--timeout SEC] [--allow PATTERN]...)" ;;
+        --session)   require_value "$1" "$(( $# - 1 ))"; [[ -n "$2" ]] || die "--session requires a non-empty value."; SESSION="$2"; shift 2 ;;
+        --close-session) CLOSE_SESSION=1; shift ;;
+        --adopt-changes) ADOPT_CHANGES=1; shift ;;
+        *) die "Unknown option: $1 (usage: --repo <abs path> --task-file <path> [--model NAME] [--timeout SEC] [--allow PATTERN]... [--session <path> [--adopt-changes]] | --repo <abs path> --session <path> --close-session)" ;;
     esac
 done
 
 # --- Preflight ---
 [[ -n "$REPO" ]] || die "--repo is required."
-[[ -n "$TASK_FILE" ]] || die "--task-file is required."
+if [[ "$CLOSE_SESSION" -eq 1 ]]; then
+    [[ -n "$SESSION" ]] || die "--close-session requires --session."
+    [[ -z "$TASK_FILE" ]] || die "--close-session cannot be combined with --task-file."
+    [[ "$ADOPT_CHANGES" -eq 0 ]] || die "--adopt-changes cannot be combined with --close-session."
+else
+    [[ -n "$TASK_FILE" ]] || die "--task-file is required."
+    if [[ "$ADOPT_CHANGES" -eq 1 && -z "$SESSION" ]]; then
+        die "--adopt-changes is only valid together with --session (when continuing an existing session)."
+    fi
+fi
 if [[ ! "$TIMEOUT" =~ ^[0-9]+$ || "$TIMEOUT" -le 0 ]]; then
     die "--timeout must be a positive integer (got: '$TIMEOUT')."
 fi
@@ -447,10 +564,12 @@ fi
 [[ -f "$VERIFY" ]] || die "codex-verify.sh not found next to this script: $VERIFY"
 [[ -f "$SAFETY" ]] || die "codex-implement-safety.txt not found next to this script: $SAFETY"
 
-[[ ! -L "$TASK_FILE" ]] || die "Task file must not be a symlink: $TASK_FILE"
-[[ -f "$TASK_FILE" ]] || die "Task file not found: $TASK_FILE"
-if ! grep -q '[^[:space:]]' "$TASK_FILE"; then
-    die "Task file is empty: $TASK_FILE"
+if [[ "$CLOSE_SESSION" -eq 0 ]]; then
+    [[ ! -L "$TASK_FILE" ]] || die "Task file must not be a symlink: $TASK_FILE"
+    [[ -f "$TASK_FILE" ]] || die "Task file not found: $TASK_FILE"
+    if ! grep -q '[^[:space:]]' "$TASK_FILE"; then
+        die "Task file is empty: $TASK_FILE"
+    fi
 fi
 
 [[ -d "$REPO" ]] || die "Repository directory not found: $REPO"
@@ -484,9 +603,304 @@ if ! LC_ALL=C grep -q '^[ -~]*$' <<< "$REPO_REAL"; then
     die "Repository path must be ASCII-only (Codex CLI WebSocket limitation): $REPO_REAL . Create a git worktree at an ASCII path (e.g. git worktree add -b codex-work-NAME /tmp/work-NAME) and run again from there."
 fi
 
-STATUS_OUT="$(git -C "$REPO_REAL" status --porcelain)" || die "Unable to read git status."
-if [[ -n "$STATUS_OUT" ]]; then
-    die "Working tree is not clean. Commit or stash your changes first."
+# The temporary directory must be outside the repository (checked here because the session code needs it too).
+TMP_BASE="${TMPDIR:-/tmp}"
+# It never dies: it returns 1 with the message in TMP_ERR, so that code running after Codex was called can report
+# the failure without leaving the script (preflight callers die with the message).
+check_tmp_dir() {
+    TMP_ERR=""
+    TMP_REAL="$(cd "$TMP_BASE" 2>/dev/null && pwd -P)" || { TMP_ERR="Temporary directory not found: $TMP_BASE"; return 1; }
+    if path_within "$TMP_REAL" "$REPO_REAL"; then
+        TMP_ERR="Temporary directory must be outside the repository (TMPDIR=$TMP_REAL). Point TMPDIR to a directory outside the repository."
+        return 1
+    fi
+    return 0
+}
+
+# --- Session helpers (continued delegation) ---
+# Session file format (one "key=value" per line, LF; "owned" is repeated):
+#   version=1
+#   repo=<base64 of the repository root>
+#   snapshot=<base64 of the snapshot path (always <session>.snapshot)>
+#   snapshot_sha256=<sha256 (64 lower-case hex) of the snapshot, recorded in round 1 and kept by every later round>
+#   round=<number of the last finished round, a positive integer>
+#   owned=<base64 of a repo-relative path>   (zero or more)
+b64e() { printf '%s' "$1" | base64 | tr -d '\r\n'; }
+B64_DECODE_FLAG="--decode"
+if ! printf '' | base64 --decode >/dev/null 2>&1; then B64_DECODE_FLAG="-D"; fi
+b64d_raw() {
+    # b64d_raw VALUE: prints the decoded bytes exactly (callers append a sentinel char to keep trailing newlines)
+    printf '%s' "$1" | base64 "$B64_DECODE_FLAG" 2>/dev/null
+}
+
+# Display only: join with commas, a newline inside a name shown as the text "\n" so one log line cannot be split
+# by a crafted file name. The arrays stay the source of truth.
+display_join() {
+    local out='' first=1 p esc
+    for p in "$@"; do
+        esc="${p//$'\n'/\\n}"
+        [[ "$first" -eq 1 ]] || out+=','
+        out+="$esc"
+        first=0
+    done
+    printf '%s' "$out"
+}
+
+# dirty_paths ARRAYNAME: every path git reports as changed (staged, unstaged, untracked; both sides of a rename)
+# as repo-relative paths, read from the NUL-separated status output so no name is split or unquoted wrongly.
+# Returns 1 when git fails (the caller decides what that means).
+dirty_paths() {
+    local -n __dp_out="$1"
+    local entry status path
+    __dp_out=()
+    DIRTY_ERR=""
+    check_tmp_dir || { DIRTY_ERR="$TMP_ERR"; return 1; }
+    DIRTY_TMP="$(mktemp "$TMP_REAL/codex_implement_status_XXXXXX")" || return 1
+    if ! git -C "$REPO_REAL" status --porcelain=v1 --untracked-files=all --ignore-submodules=none -z >"$DIRTY_TMP" 2>/dev/null; then
+        rm -f -- "$DIRTY_TMP"; DIRTY_TMP=""
+        return 1
+    fi
+    while IFS= read -r -d '' entry; do
+        [[ ${#entry} -ge 4 ]] || continue
+        status="${entry:0:2}"
+        path="${entry:3}"
+        __dp_out+=("$path")
+        if [[ "$status" == *R* || "$status" == *C* ]]; then
+            IFS= read -r -d '' path || true
+            [[ -z "$path" ]] || __dp_out+=("$path")
+        fi
+    done <"$DIRTY_TMP"
+    rm -f -- "$DIRTY_TMP"; DIRTY_TMP=""
+    return 0
+}
+
+# dedup_sorted SRC DST: unique, sorted (byte order) copy. SRC and DST may be the same array. The sort works on
+# NUL-delimited streams so a path with a newline is never split.
+dedup_sorted() {
+    local -n __ds_src="$1" __ds_dst="$2"
+    local -A __ds_seen=()
+    local __ds_uniq=() __ds_sorted=() __ds_p
+    for __ds_p in ${__ds_src[@]+"${__ds_src[@]}"}; do
+        [[ -n "$__ds_p" ]] || continue
+        [[ -z "${__ds_seen[$__ds_p]+x}" ]] || continue
+        __ds_seen["$__ds_p"]=1
+        __ds_uniq+=("$__ds_p")
+    done
+    if [[ ${#__ds_uniq[@]} -gt 0 ]]; then
+        while IFS= read -r -d '' __ds_p; do __ds_sorted+=("$__ds_p"); done < <(printf '%s\0' "${__ds_uniq[@]}" | LC_ALL=C sort -z)
+    fi
+    __ds_dst=(${__ds_sorted[@]+"${__ds_sorted[@]}"})
+}
+
+read_session_field() { awk -F= -v key="$2" '$1==key{print substr($0, length($1)+2); exit}' "$1"; }
+count_session_field() { awk -F= -v key="$2" '$1==key{c++} END{print c+0}' "$1"; }
+
+validate_owned_path() {
+    # non-empty, relative, no ".." segment (backslashes are legal characters in a POSIX file name)
+    local p="$1"
+    [[ -n "$p" ]] || die 'Session file is invalid: empty owned entry.'
+    [[ "$p" != /* ]] || die "Session file is invalid: owned entry is absolute: $p"
+    [[ "/$p/" != *'/../'* ]] || die "Session file is invalid: owned entry contains '..': $p"
+}
+
+# session_write DEST SNAPSHOT SNAPSHOT_SHA256 ROUND [OWNED...]: writes a temporary file next to DEST (created by mktemp, so it is
+# always a file this call made; mode 600) and renames it over DEST, so a failure never leaves a half-written
+# session file. DEST must be absent or a regular file (never a directory or a link): mv would move the file INTO a
+# directory. After the rename DEST is read back and must hold exactly what was written. Returns 1 on any failure;
+# only the temporary file this call created is ever removed.
+session_write() {
+    local dest="$1" snap="$2" sha="$3" round="$4" tmp enc p content got
+    shift 4
+    [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || return 1
+    content="version=1"$'\n'
+    enc="$(b64e "$REPO_REAL")"; [[ -n "$enc" ]] || return 1
+    content+="repo=$enc"$'\n'
+    enc="$(b64e "$snap")"; [[ -n "$enc" ]] || return 1
+    content+="snapshot=$enc"$'\n'"snapshot_sha256=$sha"$'\n'"round=$round"$'\n'
+    for p in "$@"; do
+        [[ -n "$p" ]] || continue
+        enc="$(b64e "$p")"; [[ -n "$enc" ]] || return 1
+        content+="owned=$enc"$'\n'
+    done
+    tmp="$( umask 077; mktemp "$dest.tmp.XXXXXX" 2>/dev/null )" || return 1
+    [[ -n "$tmp" && -f "$tmp" ]] || return 1
+    if ! printf '%s' "$content" >"$tmp" 2>/dev/null; then rm -f -- "$tmp" 2>/dev/null; return 1; fi
+    if [[ -e "$dest" || -L "$dest" ]]; then
+        if [[ -L "$dest" || ! -f "$dest" ]]; then rm -f -- "$tmp" 2>/dev/null; return 1; fi
+    fi
+    if ! mv -f -- "$tmp" "$dest" 2>/dev/null; then rm -f -- "$tmp" 2>/dev/null; return 1; fi
+    if [[ -L "$dest" || ! -f "$dest" ]]; then
+        # something replaced DEST between the check and the rename: take back what this call may have moved into it
+        if [[ -d "$dest" ]]; then rm -f -- "$dest/$(basename -- "$tmp")" 2>/dev/null; fi
+        return 1
+    fi
+    got="$(cat -- "$dest" 2>/dev/null; printf x)" || return 1
+    [[ "$got" == "${content}x" ]] || return 1
+    return 0
+}
+
+create_exclusive() {
+    # fails if the path exists (also as a link), so nothing existing is ever written through
+    ( set -o noclobber; : >"$1" ) 2>/dev/null || die "Could not create session file exclusively: $1"
+}
+
+acquire_lock() {
+    # exclusive create (noclobber): never races past another run's lock. The lock counts as held from the moment
+    # it exists, and carries a random token so that only this run's lock is ever removed.
+    LOCK_TOKEN="$$.$RANDOM$RANDOM$RANDOM.$(date +%s)"
+    # the exact line written (without its newline) is kept in memory: cleanup removes the lock only when the file
+    # holds exactly this
+    LOCK_CONTENT="$(printf 'pid=%s time=%s token=%s' "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$LOCK_TOKEN")"
+    if ( set -o noclobber; : >"$LOCK_PATH" ) 2>/dev/null; then
+        LOCK_HELD=1
+        if ! printf '%s\n' "$LOCK_CONTENT" >"$LOCK_PATH" 2>/dev/null; then
+            # cannot write the token: the empty lock this run just created is removed again
+            LOCK_HELD=0
+            rm -f -- "$LOCK_PATH" 2>/dev/null || true
+            die "Unable to write the session lock: $LOCK_PATH"
+        fi
+        return 0
+    fi
+    local info=''
+    [[ -f "$LOCK_PATH" ]] && info="$(cat -- "$LOCK_PATH" 2>/dev/null | tr -d '\r\n' || true)"
+    die "Session is locked by another run (lock file: $LOCK_PATH, content: ${info:-unreadable}). If that run is no longer active, remove the lock file by hand and run again."
+}
+
+# fp_of PATH: a fingerprint (kind and content hash) kept only in memory, to notice a change made while Codex ran.
+fp_of() {
+    local f="$1" t
+    if [[ -L "$f" ]]; then t="$(readlink -- "$f")" || return 1; printf 'link %s' "$t"; return 0; fi
+    if [[ -f "$f" ]]; then guard_sha "$f"; return; fi
+    if [[ -e "$f" ]]; then printf 'other'; return 0; fi
+    printf 'missing'
+}
+
+# load_session_file REQUIRE_SIDECAR: strict validation of the session file (it must be exactly what this script
+# writes). Sets OWNED and ROUND (the number of the round about to run). Dies on any problem.
+load_session_file() {
+    local require_sidecar="$1" line field cnt dec SREPO SSNAP SROUND enc got
+    OWNED=()
+    # strict validation: a session file that is not exactly what this script writes is refused
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -n "$line" ]] || continue
+        case "$line" in
+            *=*) ;;
+            *) die "Session file is invalid: malformed line." ;;
+        esac
+        case "${line%%=*}" in
+            version|repo|snapshot|snapshot_sha256|round|owned) ;;
+            *) die "Session file is invalid: unknown field ${line%%=*}" ;;
+        esac
+    done <"$SESSION_PATH"
+    for field in version repo snapshot snapshot_sha256 round; do
+        cnt="$(count_session_field "$SESSION_PATH" "$field")"
+        [[ "$cnt" -eq 1 ]] || die "Session file is invalid: duplicated or missing '$field' field."
+    done
+    [[ "$(read_session_field "$SESSION_PATH" version)" == 1 ]] || die "Session file is invalid: unsupported version."
+    dec="$(b64d_raw "$(read_session_field "$SESSION_PATH" repo)" || exit 1; printf x)" || die "Session file is invalid: unreadable repo field."
+    SREPO="${dec%x}"
+    [[ "$SREPO" == "$REPO_REAL" ]] || die "Session belongs to a different repository: $SREPO (this run: $REPO_REAL). A session must be continued with the same script flavour (.sh or .ps1) that started it."
+    dec="$(b64d_raw "$(read_session_field "$SESSION_PATH" snapshot)" || exit 1; printf x)" || die "Session file is invalid: unreadable snapshot field."
+    SSNAP="${dec%x}"
+    [[ "$SSNAP" == "$SNAP_SIDECAR" ]] || die "Session file is invalid: unexpected snapshot path: $SSNAP"
+    SNAP_SHA="$(read_session_field "$SESSION_PATH" snapshot_sha256)"
+    [[ "$SNAP_SHA" =~ ^[0-9a-f]{64}$ ]] || die "Session file is invalid: snapshot_sha256 is not a sha256 value."
+    if [[ "$require_sidecar" -eq 1 ]]; then
+        # the sidecar is identified by its content, not only by its name
+        [[ -e "$SNAP_SIDECAR" || -L "$SNAP_SIDECAR" ]] || die "Session snapshot not found: $SNAP_SIDECAR"
+        [[ -f "$SNAP_SIDECAR" && ! -L "$SNAP_SIDECAR" ]] || die "Session snapshot is not a regular file: $SNAP_SIDECAR"
+        got="$(sha256_hex "$SNAP_SIDECAR")" || die "Unable to read the session snapshot: $SNAP_SIDECAR"
+        [[ "$got" == "$SNAP_SHA" ]] || die "Session snapshot does not match the checksum recorded in the session file (it was replaced or modified): $SNAP_SIDECAR . The session cannot be continued; close it with --close-session after inspecting the files."
+    fi
+    SROUND="$(read_session_field "$SESSION_PATH" round)"
+    [[ "$SROUND" =~ ^[1-9][0-9]{0,8}$ ]] || die "Session file is invalid: round is not a positive integer: $SROUND"
+    ROUND=$((SROUND + 1))
+    while IFS= read -r enc; do
+        enc="${enc#v:}"
+        [[ -n "$enc" ]] || die "Session file is invalid: empty owned entry."
+        dec="$(b64d_raw "$enc" || exit 1; printf x)" || die "Session file is invalid: unreadable owned entry."
+        validate_owned_path "${dec%x}"
+        OWNED+=("${dec%x}")
+    done < <(awk -F= '$1=="owned"{print "v:" substr($0, length($1)+2)}' "$SESSION_PATH")
+}
+
+# --- Session path, lock, --close-session ---
+if [[ -n "$SESSION" ]]; then
+    SESSION_DIR_IN="$(dirname -- "$SESSION")"
+    [[ -d "$SESSION_DIR_IN" ]] || die "Session directory not found: $SESSION_DIR_IN"
+    # the parent is resolved to its real path, so a linked parent cannot hide a session file inside the repository
+    SESSION_DIR="$(cd "$SESSION_DIR_IN" && pwd -P)" || die "Unable to resolve the session directory: $SESSION_DIR_IN"
+    SESSION_PATH="$SESSION_DIR/$(basename -- "$SESSION")"
+    SNAP_SIDECAR="$SESSION_PATH.snapshot"
+    LOCK_PATH="$SESSION_PATH.lock"
+    [[ ! -d "$SESSION_PATH" ]] || die "Session path is a directory: $SESSION_PATH"
+    if path_within "$SESSION_PATH" "$REPO_REAL" || path_within "$SNAP_SIDECAR" "$REPO_REAL" || path_within "$LOCK_PATH" "$REPO_REAL"; then
+        die "Session file must be outside the repository: $SESSION_PATH"
+    fi
+    [[ ! -L "$SESSION_PATH" ]] || die "Session file must not be a link: $SESSION_PATH"
+    [[ ! -L "$SNAP_SIDECAR" ]] || die "Session snapshot must not be a link: $SNAP_SIDECAR"
+    acquire_lock
+fi
+if [[ "$CLOSE_SESSION" -eq 1 ]]; then
+    [[ -f "$SESSION_PATH" ]] || die "Session file not found: $SESSION_PATH"
+    # only a valid session of this repository is removed (nothing is deleted when the file is something else)
+    load_session_file 0
+    if [[ -e "$SNAP_SIDECAR" || -L "$SNAP_SIDECAR" ]]; then
+        [[ -f "$SNAP_SIDECAR" && ! -L "$SNAP_SIDECAR" ]] || die "Session snapshot is not a regular file, nothing was removed (inspect the files and remove them by hand): $SNAP_SIDECAR"
+        # only the file this session recorded is deleted: any other content is left in place and nothing is removed
+        CLOSE_SHA="$(sha256_hex "$SNAP_SIDECAR")" || die "Unable to read the session snapshot, nothing was removed (inspect the files and remove them by hand): $SNAP_SIDECAR"
+        [[ "$CLOSE_SHA" == "$SNAP_SHA" ]] || die "Session snapshot does not match the checksum recorded in the session file, nothing was removed (inspect the files and remove them by hand): $SNAP_SIDECAR"
+        # the snapshot goes first and the session file last, so a failed close can be repeated with the same command
+        rm -f -- "$SNAP_SIDECAR" || die "Unable to remove the session snapshot: $SNAP_SIDECAR"
+    else
+        printf 'CODEX: the session snapshot was already missing: %s\n' "$SNAP_SIDECAR" >&2
+    fi
+    rm -f -- "$SESSION_PATH" || die "Unable to remove the session file: $SESSION_PATH"
+    printf '%s closed path=%s\n' "$SESSION_SENTINEL" "$SESSION_PATH"
+    exit 0
+fi
+
+# --- Working tree state: clean (no session / new session) or only owned paths (continuation) ---
+IS_CONTINUATION=0
+OWNED=()
+ROUND=1
+if [[ -n "$SESSION" && -e "$SESSION_PATH" ]]; then
+    [[ -f "$SESSION_PATH" ]] || die "Session path exists but is not a regular file: $SESSION_PATH"
+    IS_CONTINUATION=1
+fi
+
+if [[ "$IS_CONTINUATION" -eq 1 ]]; then
+    load_session_file 1
+
+    dirty_paths CURRENT_DIRTY || die "${DIRTY_ERR:-Unable to read git status.}"
+    declare -A OWNED_SET=()
+    for p in ${OWNED[@]+"${OWNED[@]}"}; do OWNED_SET["$p"]=1; done
+    OUTSIDE=()
+    for p in ${CURRENT_DIRTY[@]+"${CURRENT_DIRTY[@]}"}; do
+        [[ -n "${OWNED_SET[$p]+x}" ]] || OUTSIDE+=("$p")
+    done
+    dedup_sorted OUTSIDE OUTSIDE
+    if [[ ${#OUTSIDE[@]} -gt 0 ]]; then
+        if [[ "$ADOPT_CHANGES" -ne 1 ]]; then
+            die "Working tree has changes outside this delegation session: $(display_join "${OUTSIDE[@]}") . Commit or stash them, or add them to the session with --adopt-changes after confirming they belong to this work."
+        fi
+        ADOPTED=(${OWNED[@]+"${OWNED[@]}"} "${OUTSIDE[@]}")
+        dedup_sorted ADOPTED OWNED
+        printf '%s adopted=%s paths=%s\n' "$SESSION_SENTINEL" "${#OUTSIDE[@]}" "$(display_join "${OUTSIDE[@]}")"
+        printf 'CODEX: adopted=%s\n' "$(display_join "${OUTSIDE[@]}")" >&2
+    fi
+else
+    if [[ "$ADOPT_CHANGES" -eq 1 ]]; then
+        die "--adopt-changes is only valid when continuing an existing session (no session file at $SESSION_PATH)."
+    fi
+    # --untracked-files=all: a status.showUntrackedFiles=no setting must not hide untracked files here
+    STATUS_OUT="$(git -C "$REPO_REAL" status --porcelain --untracked-files=all --ignore-submodules=none)" || die "Unable to read git status."
+    if [[ -n "$STATUS_OUT" ]]; then
+        die "Working tree is not clean. Commit or stash your changes first."
+    fi
+    if [[ -n "$SESSION" ]]; then
+        [[ ! -e "$SNAP_SIDECAR" ]] || die "Session snapshot exists without a session file: $SNAP_SIDECAR . Remove it by hand if it is a leftover."
+    fi
 fi
 
 TASK_DIR="$(cd "$(dirname "$TASK_FILE")" && pwd -P)" || die "Unable to resolve task file path: $TASK_FILE"
@@ -496,13 +910,10 @@ if path_within "$TASK_REAL" "$REPO_REAL"; then
 fi
 
 # --- Build the specification (outside the repository) ---
-TMP_BASE="${TMPDIR:-/tmp}"
-TMP_REAL="$(cd "$TMP_BASE" 2>/dev/null && pwd -P)" || die "Temporary directory not found: $TMP_BASE"
-if path_within "$TMP_REAL" "$REPO_REAL"; then
-    die "Temporary directory must be outside the repository (TMPDIR=$TMP_REAL). Point TMPDIR to a directory outside the repository."
-fi
-SPEC_FILE="$(mktemp "$TMP_BASE/codex_implement_spec_XXXXXX")" ||
-    die "Unable to create temporary specification file under $TMP_BASE"
+check_tmp_dir || die "$TMP_ERR"
+# Created under the resolved path, so cleanup removes this very file even if TMPDIR is re-pointed during the run.
+SPEC_FILE="$(mktemp "$TMP_REAL/codex_implement_spec_XXXXXX")" ||
+    die "Unable to create temporary specification file under $TMP_REAL"
 SAFETY_TEXT="$(cat "$SAFETY")"
 {
     printf '%s\n\n---\n\n' "$SAFETY_TEXT"
@@ -511,17 +922,42 @@ SAFETY_TEXT="$(cat "$SAFETY")"
 } >"$SPEC_FILE" || die "Unable to write specification file: $SPEC_FILE"
 
 # --- Snapshot ---
-set +e
-SNAP_OUT="$(bash "$VERIFY" snapshot --repo "$REPO_REAL")"
-SNAP_CODE=$?
-set -e
-if [[ $SNAP_CODE -ne 0 ]]; then
-    if [[ -n "$SNAP_OUT" ]]; then printf '%s\n' "$SNAP_OUT"; fi
-    die "codex-verify snapshot failed (exit=$SNAP_CODE)."
+# Continuation of a session: no new snapshot, verification compares with the snapshot of round 1.
+# New session: the snapshot is written to the sidecar next to the session file and kept; a run that stops
+# before Codex starts removes what it created here (ROLLBACK_ARMED).
+# No session: a temporary snapshot, removed by cleanup.
+if [[ "$IS_CONTINUATION" -eq 1 ]]; then
+    SNAP_FILE="$SNAP_SIDECAR"
+else
+    SNAP_ARGS=(snapshot --repo "$REPO_REAL")
+    if [[ -n "$SESSION" ]]; then
+        SNAP_ARGS+=(--out "$SNAP_SIDECAR")
+        SNAP_CREATED=1; ROLLBACK_ARMED=1
+    fi
+    set +e
+    SNAP_OUT="$(bash "$VERIFY" "${SNAP_ARGS[@]}")"
+    SNAP_CODE=$?
+    set -e
+    if [[ $SNAP_CODE -ne 0 ]]; then
+        if [[ -n "$SNAP_OUT" ]]; then printf '%s\n' "$SNAP_OUT"; fi
+        die "codex-verify snapshot failed (exit=$SNAP_CODE)."
+    fi
+    SNAP_REPORTED="$(printf '%s\n' "$SNAP_OUT" | sed -n 's/^SNAPSHOT: //p' | tail -n 1)"
+    SNAP_REPORTED="${SNAP_REPORTED%$'\r'}"
+    if [[ -n "$SESSION" ]]; then
+        # the sidecar is kept: it is not a temporary file and must not be removed by cleanup
+        [[ -f "$SNAP_SIDECAR" ]] || die "codex-verify snapshot did not create the session snapshot: $SNAP_SIDECAR"
+        SNAP_FILE="$SNAP_SIDECAR"
+        create_exclusive "$SESSION_PATH"
+        SESSION_CREATED=1
+        SNAP_SHA="$(sha256_hex "$SNAP_FILE")" || die "Unable to compute the checksum of the session snapshot: $SNAP_FILE"
+        session_write "$SESSION_PATH" "$SNAP_FILE" "$SNAP_SHA" 1 || die "Unable to write the session file: $SESSION_PATH"
+    else
+        SNAPSHOT_PATH="$SNAP_REPORTED"
+        [[ -n "$SNAPSHOT_PATH" ]] || die "codex-verify snapshot did not report a SNAPSHOT: path."
+        SNAP_FILE="$SNAPSHOT_PATH"
+    fi
 fi
-SNAPSHOT_PATH="$(printf '%s\n' "$SNAP_OUT" | sed -n 's/^SNAPSHOT: //p' | tail -n 1)"
-SNAPSHOT_PATH="${SNAPSHOT_PATH%$'\r'}"
-[[ -n "$SNAPSHOT_PATH" ]] || die "codex-verify snapshot did not report a SNAPSHOT: path."
 
 # --- Codex ---
 PROMPT="Implement the task described in the specification provided on stdin. Follow the safety constraints at the top of the specification."
@@ -538,7 +974,17 @@ if ! guard_collect GUARD_BEFORE; then
     exit 7
 fi
 
+# Fingerprints (kept only in memory) of what the result depends on and Codex could reach: the snapshot used for the
+# verification and, in a session, the session file. The location outside the repository is not a protection by
+# itself (the sandbox may allow the temporary directory), so a change made during the run is detected afterwards.
+FP_SNAP_BEFORE="$(fp_of "$SNAP_FILE")" || die "Unable to fingerprint the snapshot: $SNAP_FILE"
+if [[ -n "$SESSION" ]]; then
+    FP_SESS_BEFORE="$(fp_of "$SESSION_PATH")" || die "Unable to fingerprint the session file: $SESSION_PATH"
+fi
+
+ROLLBACK_ARMED=0   # Codex starts now: from here on the session files stay
 printf '%s\n' '--- codex response ---'
+CODEX_CALLED=1   # from here on nothing may leave the script without the result line (see on_exit)
 set +e
 bash "$WRAPPER" "${WRAPPER_ARGS[@]}"
 CODEX_EXIT=$?
@@ -553,21 +999,66 @@ if [[ -n "$GUARD_CHANGES" ]]; then
     printf '[CODEX_GIT_CONFIG_CHANGED] Files that control Git execution changed during the run, so no git command was run (no verification; the working tree was left as is). Changed: %s\n' "$(printf '%s' "$GUARD_CHANGES" | tr '\n' ';' | sed 's/;/; /g; s/; $//')"
     cleanup
     if [[ $CODEX_EXIT -eq 0 ]]; then CODEX_LABEL="ok"; else CODEX_LABEL="failed(exit=$CODEX_EXIT)"; fi
+    RESULT_PRINTED=1
     printf '%s codex=%s verify=skipped\n' "$RESULT_SENTINEL" "$CODEX_LABEL"
     exit 6
 fi
 
-# --- Verification (always, even if Codex failed) ---
-CHECK_ARGS=(check --repo "$REPO_REAL" --snapshot "$SNAPSHOT_PATH")
-for pattern in ${ALLOWS[@]+"${ALLOWS[@]}"}; do
-    CHECK_ARGS+=(--allow "$pattern")
-done
+# --- Did Codex touch the snapshot or the session file? (reads files only, no git command) ---
+SNAP_CHANGED=0
+SESS_CHANGED=0
+FP_SNAP_AFTER="$(fp_of "$SNAP_FILE" 2>/dev/null)" || FP_SNAP_AFTER="unreadable"
+[[ "$FP_SNAP_AFTER" == "$FP_SNAP_BEFORE" ]] || SNAP_CHANGED=1
+if [[ -n "$SESSION" ]]; then
+    FP_SESS_AFTER="$(fp_of "$SESSION_PATH" 2>/dev/null)" || FP_SESS_AFTER="unreadable"
+    [[ "$FP_SESS_AFTER" == "$FP_SESS_BEFORE" ]] || SESS_CHANGED=1
+fi
 
+# --- Verification (always, even if Codex failed) ---
 printf '%s\n' '--- verification ---'
-set +e
-bash "$VERIFY" "${CHECK_ARGS[@]}"
-VERIFY_EXIT=$?
-set -e
+if [[ "$SNAP_CHANGED" -eq 1 ]]; then
+    # the snapshot is the reference of the check: a changed one is not trusted, so nothing is compared with it
+    printf '[CODEX_VERIFY_ERROR] The snapshot changed during the run (%s), so it was not used and the working tree was not verified.\n' "$SNAP_FILE"
+    printf 'Error: the snapshot changed during the run; verification was not performed.\n' >&2
+    VERIFY_EXIT=4
+else
+    CHECK_ARGS=(check --repo "$REPO_REAL" --snapshot "$SNAP_FILE")
+    for pattern in ${ALLOWS[@]+"${ALLOWS[@]}"}; do
+        CHECK_ARGS+=(--allow "$pattern")
+    done
+    set +e
+    bash "$VERIFY" "${CHECK_ARGS[@]}"
+    VERIFY_EXIT=$?
+    set -e
+fi
+
+# --- Session update (the guard passed, so git may run again) ---
+# owned = previous owned + every path that is dirty now. A failure here is reported as exit 5 (see precedence).
+SESSION_WRITE_FAILED=0
+SESSION_FAIL_REASON="could not update the session file"
+if [[ -n "$SESSION" ]]; then
+    if [[ "$SNAP_CHANGED" -eq 1 ]]; then
+        # the snapshot is the reference of every later round: a session on a changed snapshot must not go on
+        SESSION_WRITE_FAILED=1; SESSION_FAIL_REASON="the snapshot changed during the run"
+    elif [[ "$SESS_CHANGED" -eq 1 ]]; then
+        SESSION_WRITE_FAILED=1; SESSION_FAIL_REASON="the session file changed during the run"
+    elif dirty_paths FINAL_DIRTY; then
+        NEW_OWNED_RAW=(${OWNED[@]+"${OWNED[@]}"} ${FINAL_DIRTY[@]+"${FINAL_DIRTY[@]}"})
+        dedup_sorted NEW_OWNED_RAW NEW_OWNED
+        if session_write "$SESSION_PATH" "$SNAP_FILE" "$SNAP_SHA" "$ROUND" ${NEW_OWNED[@]+"${NEW_OWNED[@]}"}; then
+            printf '%s round=%s owned=%s path=%s\n' "$SESSION_SENTINEL" "$ROUND" "${#NEW_OWNED[@]}" "$SESSION_PATH"
+            printf 'CODEX: owned=%s\n' "$(display_join ${NEW_OWNED[@]+"${NEW_OWNED[@]}"})" >&2
+        else
+            SESSION_WRITE_FAILED=1
+        fi
+    else
+        SESSION_WRITE_FAILED=1; SESSION_FAIL_REASON="could not read the git status${DIRTY_ERR:+ ($DIRTY_ERR)}"
+    fi
+    if [[ $SESSION_WRITE_FAILED -eq 1 ]]; then
+        printf '%s update_failed path=%s\n' "$SESSION_SENTINEL" "$SESSION_PATH"
+        printf 'Error: %s (%s). The session was not updated: do not continue it. The working tree is as Codex left it; inspect it and close or recreate the session.\n' "$SESSION_FAIL_REASON" "$SESSION_PATH" >&2
+    fi
+fi
 
 cleanup
 
@@ -577,9 +1068,14 @@ case "$VERIFY_EXIT" in
     2) VERIFY_LABEL="violation" ;;
     *) VERIFY_LABEL="error" ;;
 esac
+RESULT_PRINTED=1
 printf '%s codex=%s verify=%s\n' "$RESULT_SENTINEL" "$CODEX_LABEL" "$VERIFY_LABEL"
 
+# Precedence (most severe first): 6 (above) > 2 > 4 > 5 > 3 > 0
+# A session update failure must not hide a violation or a failed verification from a caller that
+# only looks at the exit code; the next round fails closed anyway when the session is stale.
 if [[ $VERIFY_EXIT -eq 2 ]]; then exit 2; fi
 if [[ $VERIFY_EXIT -ne 0 ]]; then exit 4; fi
+if [[ $SESSION_WRITE_FAILED -eq 1 ]]; then exit 5; fi
 if [[ $CODEX_EXIT -ne 0 ]]; then exit 3; fi
 exit 0
