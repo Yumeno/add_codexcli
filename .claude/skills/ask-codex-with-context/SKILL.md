@@ -277,11 +277,11 @@ stderr を分離しない運用ではモデル名は取得できないので、�
 *via Codex CLI（モデル未指定 / codex のデフォルトに委任）*
 ```
 
-#### `-Model gpt-5.5` のように明示した場合
+#### `-Model gpt-6-sol` のように明示した場合
 
 ```
 ---
-*Model: gpt-5.5 via Codex CLI*
+*Model: gpt-6-sol via Codex CLI*
 ```
 
 ### 5. 必要に応じて、Claude 自身の見解と比較してコメントを添える

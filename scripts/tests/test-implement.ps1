@@ -274,9 +274,9 @@ exit 0
     }
     Test-Case "-Model is passed through" {
         New-Repo; $env:FAKE_MODE = "ok"
-        $r = Invoke-Impl @("-Repo", $Root, "-TaskFile", $Task, "-Model", "gpt-5.5", "-Timeout", "60")
+        $r = Invoke-Impl @("-Repo", $Root, "-TaskFile", $Task, "-Model", "test-model-x", "-Timeout", "60")
         $argv = [IO.File]::ReadAllText((Join-Path $FakeDir "argv.txt"))
-        if ($r.Code -ne 0 -or $argv -notmatch "-m gpt-5.5 ") { throw "exit $($r.Code): $argv" }
+        if ($r.Code -ne 0 -or $argv -notmatch "-m test-model-x ") { throw "exit $($r.Code): $argv" }
     }
     Test-Case "repo path with spaces works" {
         New-Repo

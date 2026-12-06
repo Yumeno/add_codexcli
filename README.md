@@ -4,7 +4,7 @@ Claude Code から OpenAI Codex CLI にセカンドオピニオンを求める�
 
 ## 概要
 
-Claude Code での作業中に、Codex CLI（gpt-5.5）へ質問・監査・レビューを依頼できるカスタムスキルを提供します。
+Claude Code での作業中に、Codex CLI へ質問・監査・レビューを依頼できるカスタムスキルを提供します。
 
 - **`/ask-codex`** — 質問テキストを Codex に投げてセカンドオピニオンを得る
 - **`/ask-codex-with-context`** — 現在のファイルや git diff を添えて Codex に渡す
@@ -371,8 +371,11 @@ Codex 自身に直接作成・編集させます。Claude 側のトークン消�
 
 ```
 /set-codex-model                       # 現状を表示
-/set-codex-model gpt-5.5         # 既定モデルを保存
+/set-codex-model gpt-6-sol             # 既定モデルを保存
 ```
+
+`gpt-6-sol` は例です(2026-12 時点)。使えるモデル名は時期と Codex CLI の版で変わるので、
+`/list-codex-models` で確認してください。
 
 設定ファイルはホスト間で共有される単一の場所に置かれます:
 
@@ -400,18 +403,18 @@ Claude CodeでもAntigravity CLIでも同じデフォルトが使われます。
 
 ```ini
 # codex-wrapper.conf
-model=gpt-5.5
+model=gpt-6-sol
 ```
 
 #### CLI から直接操作
 
 ```bash
 # bash
-bash scripts/codex-wrapper.sh --set-model gpt-5.5
+bash scripts/codex-wrapper.sh --set-model gpt-6-sol
 bash scripts/codex-wrapper.sh --show-model
 
 # PowerShell
-powershell -File scripts/codex-wrapper.ps1 -SetModel gpt-5.5
+powershell -File scripts/codex-wrapper.ps1 -SetModel gpt-6-sol
 powershell -File scripts/codex-wrapper.ps1 -ShowModel
 ```
 
@@ -637,7 +640,7 @@ npm install -g @openai/codex
 
 ## 制約事項
 
-- ChatGPT アカウント認証の場合、使用可能モデルは codex CLI のバージョンで変わる。現行は `gpt-5.5` 等。`codex debug models` または `/list-codex-models` で確認
+- ChatGPT アカウント認証の場合、使用可能モデルは codex CLI のバージョンで変わる。2026-12 時点の例は `gpt-6-sol`。`codex debug models` または `/list-codex-models` で確認
 - 日本語パスを含む作業ディレクトリでは Codex CLI の WebSocket 接続でエラーが出るため、ラッパーで `-C` フラグにより回避
 - Codex CLI の応答時間はネットワーク状況やプロンプトの複雑さに依存（デフォルトタイムアウト: 120秒）
 

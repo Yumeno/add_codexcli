@@ -19,6 +19,7 @@ trap cleanup_test_conf EXIT
 
 PASSED=0
 FAILED=0
+SKIPPED=0
 TOTAL=0
 
 test_case() {
@@ -35,6 +36,48 @@ pass() {
 fail() {
     echo "FAIL: $1"
     FAILED=$((FAILED + 1))
+}
+
+# A skipped case is neither a pass nor a failure.
+skip() {
+    echo "SKIP: $1"
+    SKIPPED=$((SKIPPED + 1))
+}
+
+# Pick a real model name for the cases that call the real codex with --model.
+# Priority: $CODEX_TEST_MODEL, else the first ^gpt-[0-9] name reported by this
+# repo's list-codex-models.sh. Returns 1 (caller should SKIP) if none is found.
+TEST_MODEL=""
+resolve_test_model() {
+    if [[ -n "${CODEX_TEST_MODEL:-}" ]]; then
+        TEST_MODEL="$CODEX_TEST_MODEL"
+        return 0
+    fi
+    local list
+    list=$(bash "$SCRIPT_DIR/scripts/list-codex-models.sh" 2>/dev/null) || return 1
+    TEST_MODEL=$(printf '%s
+' "$list" | grep -E '^gpt-[0-9]' | head -n 1 || true)
+    [[ -n "$TEST_MODEL" ]]
+}
+
+# Minimal fake codex for cases that only need the wrapper to get as far as
+# announcing the model (writes -o and exits 0). Sets MINI_DIR.
+MINI_DIR=""
+mini_codex_setup() {
+    MINI_DIR=$(mktemp -d "${TMPDIR:-/tmp}/codex_mini_XXXXXX")
+    cat > "$MINI_DIR/codex" <<'MINIEOF'
+#!/usr/bin/env bash
+while [[ $# -gt 0 ]]; do
+    if [[ "$1" == "-o" ]]; then echo "mini output" > "$2"; fi
+    shift
+done
+exit 0
+MINIEOF
+    chmod +x "$MINI_DIR/codex"
+}
+mini_codex_teardown() {
+    [[ -n "$MINI_DIR" && -d "$MINI_DIR" ]] && rm -rf "$MINI_DIR"
+    MINI_DIR=""
 }
 
 echo ""
@@ -68,9 +111,14 @@ else
 fi
 
 test_case "Supports custom model flag"
-OUTPUT=$(bash "$WRAPPER" --prompt "Say OK" --model "gpt-5.5" 2>&1)
-CODE=$?
-if [[ $CODE -eq 0 ]]; then pass; else fail "Expected exit 0, got $CODE"; fi
+if resolve_test_model; then
+    printf "(model: %s) " "$TEST_MODEL"
+    OUTPUT=$(bash "$WRAPPER" --prompt "Say OK" --model "$TEST_MODEL" 2>&1)
+    CODE=$?
+    if [[ $CODE -eq 0 ]]; then pass; else fail "Expected exit 0, got $CODE output='$OUTPUT'"; fi
+else
+    skip "no model available (set CODEX_TEST_MODEL or make list-codex-models return a gpt-N name)"
+fi
 
 test_case "Handles timeout gracefully"
 OUTPUT=$(bash "$WRAPPER" --prompt "Write a very long essay about everything" --timeout 5 2>&1)
@@ -127,9 +175,9 @@ CONF_PATH="$CODEX_WRAPPER_CONFIG"
 
 test_case "--set-model writes config and exits 0"
 rm -f "$CONF_PATH"
-OUTPUT=$(bash "$WRAPPER" --set-model "gpt-5.5" 2>&1)
+OUTPUT=$(bash "$WRAPPER" --set-model "test-model-x" 2>&1)
 CODE=$?
-if [[ $CODE -eq 0 ]] && [[ -f "$CONF_PATH" ]] && grep -q '^model=gpt-5.5$' "$CONF_PATH"; then
+if [[ $CODE -eq 0 ]] && [[ -f "$CONF_PATH" ]] && grep -q '^model=test-model-x$' "$CONF_PATH"; then
     pass
 else
     fail "Expected config write, got exit=$CODE output='$OUTPUT' conf=$(cat "$CONF_PATH" 2>/dev/null)"
@@ -175,10 +223,10 @@ CODE=$?
 if [[ $CODE -eq 1 ]]; then pass; else fail "Expected exit 1 for unsafe env, got $CODE output='$OUTPUT'"; fi
 
 test_case "--show-model reports config source after set"
-bash "$WRAPPER" --set-model "gpt-5.5" >/dev/null 2>&1
+bash "$WRAPPER" --set-model "test-model-x" >/dev/null 2>&1
 OUTPUT=$(bash "$WRAPPER" --show-model 2>&1)
 CODE=$?
-if [[ $CODE -eq 0 ]] && echo "$OUTPUT" | grep -qE 'model=gpt-5\.5.*source: config'; then
+if [[ $CODE -eq 0 ]] && echo "$OUTPUT" | grep -qE 'model=test-model-x.*source: config'; then
     pass
 else
     fail "Expected config source, got exit=$CODE output='$OUTPUT'"
@@ -213,12 +261,14 @@ else
 fi
 
 test_case "Config file is picked up on invocation (MODEL: on stderr)"
-bash "$WRAPPER" --set-model "gpt-5.5" >/dev/null 2>&1
-STDERR_OUT=$(env -u CODEX_WRAPPER_MODEL bash "$WRAPPER" --prompt "Say OK" 2>&1 1>/dev/null)
-if echo "$STDERR_OUT" | grep -qE '^MODEL: gpt-5\.5$'; then
+bash "$WRAPPER" --set-model "test-model-x" >/dev/null 2>&1
+mini_codex_setup
+STDERR_OUT=$(PATH="$MINI_DIR:$PATH" env -u CODEX_WRAPPER_MODEL bash "$WRAPPER" --prompt "Say OK" 2>&1 1>/dev/null)
+mini_codex_teardown
+if echo "$STDERR_OUT" | grep -qE '^MODEL: test-model-x$'; then
     pass
 else
-    fail "Expected 'MODEL: gpt-5.5' on stderr from config, got: $STDERR_OUT"
+    fail "Expected 'MODEL: test-model-x' on stderr from config, got: $STDERR_OUT"
 fi
 
 # Restore: remove config so subsequent tests run with clean state.
@@ -229,11 +279,13 @@ echo ""
 echo "[Group 4b: Model announcement on stderr]"
 
 test_case "Emits MODEL: line on stderr when --model is given"
-STDERR_OUT=$(bash "$WRAPPER" --prompt "Say OK" --model "gpt-5.5" 2>&1 1>/dev/null)
-if echo "$STDERR_OUT" | grep -qE '^MODEL: gpt-5\.5$'; then
+mini_codex_setup
+STDERR_OUT=$(PATH="$MINI_DIR:$PATH" bash "$WRAPPER" --prompt "Say OK" --model "test-model-x" 2>&1 1>/dev/null)
+mini_codex_teardown
+if echo "$STDERR_OUT" | grep -qE '^MODEL: test-model-x$'; then
     pass
 else
-    fail "Expected 'MODEL: gpt-5.5' on stderr, got: $STDERR_OUT"
+    fail "Expected 'MODEL: test-model-x' on stderr, got: $STDERR_OUT"
 fi
 
 test_case "Does NOT emit MODEL: line on stderr when nothing resolves"
@@ -362,6 +414,62 @@ if [[ $CODE -eq 0 ]]; then
 else
     fail "Expected exit 0 (stderr noise must not corrupt exit), got $CODE output='$OUTPUT'"
 fi
+
+# --------------------------------------------------
+echo ""
+echo "[Group 4e2: codex stdout must not duplicate the -o answer (issue #51)]"
+
+# Real codex prints its final message on stdout AND writes it to -o. The wrapper
+# must show the answer once (from the -o file) and keep codex's stdout out of
+# its own stdout.
+dup_codex_setup() {
+    local exit_code="$1"
+    FAKE_SHIM_DIR=$(mktemp -d "${TMPDIR:-/tmp}/codex_dup_XXXXXX")
+    cat > "$FAKE_SHIM_DIR/codex" <<DUPEOF
+#!/usr/bin/env bash
+OUTFILE=""
+while [[ \$# -gt 0 ]]; do
+    case "\$1" in
+        -o) OUTFILE="\$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+echo "DUP_ANSWER"
+[[ -n "\$OUTFILE" ]] && echo "DUP_ANSWER" > "\$OUTFILE"
+exit $exit_code
+DUPEOF
+    chmod +x "$FAKE_SHIM_DIR/codex"
+}
+
+test_case "Answer appears once on stdout when codex also prints it on stdout"
+dup_codex_setup 0
+OUTPUT=$(PATH="$FAKE_SHIM_DIR:$PATH" env -u CODEX_WRAPPER_MODEL bash "$WRAPPER" --prompt "anything" 2>/dev/null)
+CODE=$?
+fake_codex_teardown
+if [[ $CODE -eq 0 && "$OUTPUT" == "DUP_ANSWER" ]]; then pass
+else fail "exit=$CODE stdout='$OUTPUT' (expected exactly one DUP_ANSWER)"; fi
+
+test_case "Codex stdout is replayed on stderr when codex fails"
+dup_codex_setup 5
+STDERR_OUT=$(PATH="$FAKE_SHIM_DIR:$PATH" env -u CODEX_WRAPPER_MODEL bash "$WRAPPER" --prompt "anything" 2>&1 1>/dev/null)
+fake_codex_teardown
+if echo "$STDERR_OUT" | grep -q "Codex stdout:" && echo "$STDERR_OUT" | grep -q "DUP_ANSWER"; then pass
+else fail "stderr='$STDERR_OUT'"; fi
+
+test_case "Timeout: partial codex stdout is replayed on stderr"
+FAKE_SHIM_DIR=$(mktemp -d "${TMPDIR:-/tmp}/codex_hang_XXXXXX")
+cat > "$FAKE_SHIM_DIR/codex" <<'HANGEOF'
+#!/usr/bin/env bash
+echo "PARTIAL_OUT"
+sleep 30
+HANGEOF
+chmod +x "$FAKE_SHIM_DIR/codex"
+STDOUT_ONLY=$(PATH="$FAKE_SHIM_DIR:$PATH" env -u CODEX_WRAPPER_MODEL bash "$WRAPPER" --prompt "anything" --timeout 1 2>"$FAKE_SHIM_DIR/stderr.txt")
+CODE=$?
+STDERR_OUT=$(cat "$FAKE_SHIM_DIR/stderr.txt")
+fake_codex_teardown
+if [[ $CODE -eq 2 ]] && echo "$STDOUT_ONLY" | grep -q '\[CODEX_WRAPPER_ERROR\]'    && echo "$STDERR_OUT" | grep -q "Codex stdout:" && echo "$STDERR_OUT" | grep -q "PARTIAL_OUT"; then pass
+else fail "exit=$CODE stdout='$STDOUT_ONLY' stderr='$STDERR_OUT'"; fi
 
 # --------------------------------------------------
 echo ""
@@ -735,7 +843,7 @@ fi
 # --------------------------------------------------
 echo ""
 echo "=== Results ==="
-echo "Passed: $PASSED / $TOTAL"
+echo "Passed: $PASSED / $TOTAL (skipped: $SKIPPED)"
 if [[ $FAILED -gt 0 ]]; then
     echo "Failed: $FAILED"
     exit 1

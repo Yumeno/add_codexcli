@@ -58,6 +58,45 @@ Test-Case "-Bundled mode also produces output" {
     if ([string]::IsNullOrWhiteSpace($r.Output)) { throw "Output should not be empty" }
 }
 
+# --------------------------------------------------
+# Name extraction against a fake codex (fixed JSON catalogs, issue #51)
+$FakeDir = Join-Path $env:TEMP ("codex_listfake_" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $FakeDir -Force | Out-Null
+$FakeJson = Join-Path $FakeDir "models.json"
+[IO.File]::WriteAllText((Join-Path $FakeDir "codex.cmd"), "@echo off`r`ntype `"%FAKE_MODELS_JSON%`"`r`n", [Text.Encoding]::ASCII)
+$origPath = $env:Path
+$origJson = $env:FAKE_MODELS_JSON
+$utf8NoBom = New-Object Text.UTF8Encoding($false)
+try {
+    $env:Path = "$FakeDir;$origPath"
+    $env:FAKE_MODELS_JSON = $FakeJson
+
+    Test-Case "slug wins over service-tier id/name (no Fast / priority in list)" {
+        [IO.File]::WriteAllText($FakeJson, '{"models":[{"slug":"gpt-9-test","service_tiers":[{"id":"priority","name":"Fast"}]},{"slug":"gpt-8-mini","service_tiers":[{"id":"priority","name":"Fast"}]}]}', $utf8NoBom)
+        $r = Invoke-Helper ""
+        $lines = @($r.Output -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        if (($lines -join ",") -ne "gpt-8-mini,gpt-9-test") { throw "got: $($lines -join ',')" }
+    }
+
+    Test-Case "no slug anywhere: falls back to id/name extraction" {
+        [IO.File]::WriteAllText($FakeJson, '[{"id":"old-model-a","name":"Old A"},{"id":"old-model-b"}]', $utf8NoBom)
+        $r = Invoke-Helper ""
+        $lines = @($r.Output -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        $sorted = [string[]]$lines; [Array]::Sort($sorted, [StringComparer]::Ordinal)
+        if (($sorted -join ",") -ne "Old A,old-model-a,old-model-b") { throw "got: $($lines -join ',')" }
+    }
+
+    Test-Case "no names at all: prints raw JSON" {
+        [IO.File]::WriteAllText($FakeJson, '{"unrelated": 1}', $utf8NoBom)
+        $r = Invoke-Helper ""
+        if ($r.ExitCode -ne 0 -or $r.Output -notmatch '"unrelated"') { throw "exit=$($r.ExitCode) got: $($r.Output)" }
+    }
+} finally {
+    $env:Path = $origPath
+    $env:FAKE_MODELS_JSON = $origJson
+    Remove-Item $FakeDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 Write-Host ""
 Write-Host "=== Results ===" -ForegroundColor Cyan
 Write-Host "Passed: $passed / $total" -ForegroundColor $(if ($failed -eq 0) { "Green" } else { "Red" })
