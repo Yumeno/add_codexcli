@@ -10,6 +10,7 @@ Issueに紐づかない作業は、`issue-NN`を作業内容を表す短い識�
 
 ## 記録一覧
 
+- [2026-12-12 SECURITY.md の追加とリポジトリ設定](2026-12-12-security-policy.md)
 - [2026-12-06 Issue #55 codex-implement の続けての依頼（セッション）](2026-12-06-issue-55-session.md)
 - [2026-12-06 Issue #53 codex-implement の git 実行ガード](2026-12-06-issue-53-git-guard.md)
 - [2026-12-06 Issue #51 wrapper の重複出力、モデル名の固定、ほか](2026-12-06-issue-51-wrapper-dup-and-model-names.md)

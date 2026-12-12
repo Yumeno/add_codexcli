@@ -648,6 +648,8 @@ helper は必ず正本を編集して `bash tools/sync-skill-scripts.sh` で同�
 
 ## セキュリティ
 
+脆弱性の報告は、公開 issue ではなく [SECURITY.md](SECURITY.md) の手順(GitHub Private Vulnerability Reporting)でお願いします。
+
 - **外部依存ゼロ**: npm パッケージを使わないため、サプライチェーン攻撃のリスクがない
 - **CMD インジェクション対策**: PowerShell 版は `Process.Start` で codex を直接起動し、cmd.exe やバッチファイルを経由しない。`%PATH%` や `!VAR!` などの CMD 制御文字が展開されることはない
 - **プロンプトインジェクション対策**: `--` セパレータにより、プロンプト内容が codex のオプションとして解釈されることを防止
